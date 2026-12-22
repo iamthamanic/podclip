@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+config.yaml
+config.local.yaml
+*service-account*.json
+*credentials*.json
+
+# Media files — NEVER commit full podcast audio/video or exported WAV/MP4 takes
+*.mp3
+*.mp4
+*.wav
+*.m4a
+*.mkv
+*.mov
+*.ogg
+*.flac
+*.aac
+*.webm
+*.opus
+
+# Working / cache / output directories
+cache/
+tmp/
+out/
+exports/
+samples/
+manifests/
+.podclip_cache/
+.podclip_state.json
+
+# OS
+.DS_Store
+Thumbs.db

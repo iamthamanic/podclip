@@ -1,0 +1,67 @@
+# Podclip configuration example (copy to config.yaml)
+podcast:
+  name: "Verprügelt mit Drachen"
+  rss_url: ""
+  language: "de"
+  known_roles:
+    - "Faruk"
+    - "Gumo"
+    - "Erzähler"
+    - "OOC"
+
+llm:
+  base_url: "https://ollama.com/v1"
+  model: "glm-5.3-flash"
+  # api_key is read from LLM_API_KEY env var
+  chunk_max_chars: 18000
+  chunk_overlap_segments: 6
+  temperature: 0.2
+  timeout_seconds: 180
+
+transcribe:
+  backend: "auto" # auto | mlx | faster-whisper | mock
+  model: "large-v3-turbo"
+  language: "de"
+
+prefilter:
+  enabled: true
+  window_seconds: 20.0
+  step_seconds: 5.0
+  min_score: 0.55
+
+voices:
+  db_dir: "voices"
+  similarity_threshold: 0.78
+  unknown_sample_seconds: 8.0
+
+storypipe:
+  sample_rate: 48000
+  default_background: "tavern_main"
+  default_camera: "medium"
+  exclude_ooc: true
+  role_rigs:
+    Faruk:
+      rig: "faruk_rig"
+      species: "human"
+    Gumo:
+      rig: "gumo_rig"
+      species: "goblin"
+    "Erzähler":
+      rig: "dm_rig"
+      species: "human"
+
+video_clip:
+  aspect_ratio: "9:16"
+  width: 1080
+  height: 1920
+  chunk_words: [2, 5]
+  max_lines: 2
+  max_chars_per_line: 28
+
+sheets:
+  sheet_id: "" # or GOOGLE_SHEET_ID env
+  clips_worksheet: "Clips"
+  speakers_worksheet: "UnknownSpeakers"
+
+webhook:
+  url: "" # or WEBHOOK_URL env

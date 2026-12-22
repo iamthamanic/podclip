@@ -1,0 +1,85 @@
+name: Podclip Analyze Episode
+
+on:
+  repository_dispatch:
+    types: [new-episode]
+  workflow_dispatch:
+    inputs:
+      rss_url:
+        description: "Podcast RSS feed URL"
+        required: false
+        type: string
+      episode_url:
+        description: "Direct media URL (MP3/MP4) for a single episode"
+        required: false
+        type: string
+      episode_id:
+        description: "Optional episode ID override"
+        required: false
+        type: string
+      title:
+        description: "Optional episode title override"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install podclip
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[whisper,sheets]"
+
+      - name: Run podclip analyze
+        env:
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL || 'https://ollama.com/v1' }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL || 'glm-5.3-flash' }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          RSS_URL: ${{ github.event.client_payload.rss_url || inputs.rss_url }}
+          EPISODE_URL: ${{ github.event.client_payload.episode_url || inputs.episode_url }}
+          EPISODE_ID: ${{ github.event.client_payload.episode_id || inputs.episode_id }}
+          EPISODE_TITLE: ${{ github.event.client_payload.title || inputs.title }}
+        run: |
+          mkdir -p manifests
+          ARGS=(analyze --out manifests/clip_manifest.json --backend faster-whisper)
+          if [ -n "$EPISODE_URL" ]; then
+            ARGS+=(--input "$EPISODE_URL")
+          elif [ -n "$RSS_URL" ]; then
+            ARGS+=(--rss "$RSS_URL" --latest)
+          else
+            echo "Either episode_url or rss_url must be provided." >&2
+            exit 1
+          fi
+          if [ -n "$EPISODE_ID" ]; then ARGS+=(--episode-id "$EPISODE_ID"); fi
+          if [ -n "$EPISODE_TITLE" ]; then ARGS+=(--title "$EPISODE_TITLE"); fi
+          podclip "${ARGS[@]}"
+
+          if [ -n "$GOOGLE_SHEET_ID" ] && [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON" ]; then
+            podclip sheet sync --manifest manifests/clip_manifest.json --direction push
+          fi
+
+      - name: Upload clip_manifest.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-manifest-${{ github.run_id }}
+          path: manifests/clip_manifest.json
+          retention-days: 30

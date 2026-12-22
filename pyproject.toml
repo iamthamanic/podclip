@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "podclip"
+version = "0.1.0"
+description = "Autonomous podcast & video clip analyzer, Cold-Open scorer, and StoryPipe/9:16 exporter"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Ben Miehling" }]
+dependencies = [
+  "httpx>=0.27.0",
+  "numpy>=1.26.0",
+  "PyYAML>=6.0.1",
+]
+
+[project.optional-dependencies]
+whisper = ["faster-whisper>=1.0.3"]
+mlx = ["mlx-whisper>=0.4.0"]
+sheets = ["gspread>=6.1.0", "google-auth>=2.30.0"]
+yt = ["yt-dlp>=2024.8.6"]
+dev = [
+  "pytest>=8.2.0",
+  "jsonschema>=4.22.0",
+]
+
+[project.scripts]
+podclip = "podclip.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

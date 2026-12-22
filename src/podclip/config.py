@@ -1,0 +1,181 @@
+"""Configuration loader (YAML + environment variables)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_LLM_BASE_URL = "https://ollama.com/v1"
+DEFAULT_LLM_MODEL = "glm-5.3-flash"
+
+
+@dataclass
+class LLMConfig:
+    base_url: str = DEFAULT_LLM_BASE_URL
+    api_key: str = ""
+    model: str = DEFAULT_LLM_MODEL
+    chunk_max_chars: int = 18000
+    chunk_overlap_segments: int = 6
+    temperature: float = 0.2
+    timeout_seconds: float = 180.0
+
+
+@dataclass
+class TranscribeConfig:
+    backend: str = "auto"  # auto | mlx | faster-whisper | mock
+    model: str = "large-v3-turbo"
+    language: str = "de"
+
+
+@dataclass
+class PrefilterConfig:
+    enabled: bool = True
+    window_seconds: float = 20.0
+    step_seconds: float = 5.0
+    min_score: float = 0.55
+
+
+@dataclass
+class VoicesConfig:
+    db_dir: str = "voices"
+    similarity_threshold: float = 0.78
+    unknown_sample_seconds: float = 8.0
+
+
+@dataclass
+class StoryPipeConfig:
+    sample_rate: int = 48000
+    default_background: str = "tavern_main"
+    default_camera: str = "medium"
+    exclude_ooc: bool = True
+    role_rigs: dict[str, dict[str, str]] = field(
+        default_factory=lambda: {
+            "Faruk": {"rig": "faruk_rig", "species": "human"},
+            "Gumo": {"rig": "gumo_rig", "species": "goblin"},
+            "Erzähler": {"rig": "dm_rig", "species": "human"},
+        }
+    )
+
+
+@dataclass
+class VideoClipConfig:
+    aspect_ratio: str = "9:16"
+    width: int = 1080
+    height: int = 1920
+    chunk_words: tuple[int, int] = (2, 5)
+    max_lines: int = 2
+    max_chars_per_line: int = 28
+
+
+@dataclass
+class SheetsConfig:
+    sheet_id: str = ""
+    service_account_json: str = ""
+    clips_worksheet: str = "Clips"
+    speakers_worksheet: str = "UnknownSpeakers"
+
+
+@dataclass
+class PodclipConfig:
+    podcast_name: str = "Verprügelt mit Drachen"
+    rss_url: str = ""
+    language: str = "de"
+    known_roles: list[str] = field(
+        default_factory=lambda: ["Faruk", "Gumo", "Erzähler", "OOC"]
+    )
+    cache_dir: str = ""
+    webhook_url: str = ""
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    transcribe: TranscribeConfig = field(default_factory=TranscribeConfig)
+    prefilter: PrefilterConfig = field(default_factory=PrefilterConfig)
+    voices: VoicesConfig = field(default_factory=VoicesConfig)
+    storypipe: StoryPipeConfig = field(default_factory=StoryPipeConfig)
+    video_clip: VideoClipConfig = field(default_factory=VideoClipConfig)
+    sheets: SheetsConfig = field(default_factory=SheetsConfig)
+
+
+def load_config(path: str | Path | None = None) -> PodclipConfig:
+    """Load configuration from optional YAML file and override with environment variables."""
+    raw: dict[str, Any] = {}
+    if path is not None:
+        cfg_path = Path(path)
+        if cfg_path.is_file():
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+
+    cfg = PodclipConfig()
+    pod = raw.get("podcast") or {}
+    cfg.podcast_name = pod.get("name", cfg.podcast_name)
+    cfg.rss_url = pod.get("rss_url", cfg.rss_url)
+    cfg.language = os.getenv("PODCLIP_LANGUAGE") or pod.get("language", cfg.language)
+    if pod.get("known_roles"):
+        cfg.known_roles = list(pod["known_roles"])
+
+    llm_raw = raw.get("llm") or {}
+    cfg.llm = LLMConfig(
+        base_url=os.getenv("LLM_BASE_URL") or llm_raw.get("base_url") or DEFAULT_LLM_BASE_URL,
+        api_key=os.getenv("LLM_API_KEY") or llm_raw.get("api_key") or "",
+        model=os.getenv("LLM_MODEL") or llm_raw.get("model") or DEFAULT_LLM_MODEL,
+        chunk_max_chars=int(llm_raw.get("chunk_max_chars", 18000)),
+        chunk_overlap_segments=int(llm_raw.get("chunk_overlap_segments", 6)),
+        temperature=float(llm_raw.get("temperature", 0.2)),
+        timeout_seconds=float(llm_raw.get("timeout_seconds", 180.0)),
+    )
+
+    tr_raw = raw.get("transcribe") or {}
+    cfg.transcribe = TranscribeConfig(
+        backend=os.getenv("PODCLIP_TRANSCRIBE_BACKEND") or tr_raw.get("backend") or "auto",
+        model=os.getenv("PODCLIP_WHISPER_MODEL") or tr_raw.get("model") or "large-v3-turbo",
+        language=os.getenv("PODCLIP_LANGUAGE") or tr_raw.get("language") or cfg.language,
+    )
+
+    pf_raw = raw.get("prefilter") or {}
+    cfg.prefilter = PrefilterConfig(
+        enabled=bool(pf_raw.get("enabled", True)),
+        window_seconds=float(pf_raw.get("window_seconds", 20.0)),
+        step_seconds=float(pf_raw.get("step_seconds", 5.0)),
+        min_score=float(pf_raw.get("min_score", 0.55)),
+    )
+
+    v_raw = raw.get("voices") or {}
+    cfg.voices = VoicesConfig(
+        db_dir=v_raw.get("db_dir", "voices"),
+        similarity_threshold=float(v_raw.get("similarity_threshold", 0.78)),
+        unknown_sample_seconds=float(v_raw.get("unknown_sample_seconds", 8.0)),
+    )
+
+    sp_raw = raw.get("storypipe") or {}
+    if sp_raw:
+        cfg.storypipe.sample_rate = int(sp_raw.get("sample_rate", cfg.storypipe.sample_rate))
+        cfg.storypipe.default_background = sp_raw.get("default_background", cfg.storypipe.default_background)
+        cfg.storypipe.default_camera = sp_raw.get("default_camera", cfg.storypipe.default_camera)
+        cfg.storypipe.exclude_ooc = bool(sp_raw.get("exclude_ooc", cfg.storypipe.exclude_ooc))
+        if sp_raw.get("role_rigs"):
+            cfg.storypipe.role_rigs = dict(sp_raw["role_rigs"])
+
+    vc_raw = raw.get("video_clip") or {}
+    if vc_raw:
+        cw = vc_raw.get("chunk_words", [2, 5])
+        cfg.video_clip = VideoClipConfig(
+            aspect_ratio=vc_raw.get("aspect_ratio", "9:16"),
+            width=int(vc_raw.get("width", 1080)),
+            height=int(vc_raw.get("height", 1920)),
+            chunk_words=(int(cw[0]), int(cw[1])),
+            max_lines=int(vc_raw.get("max_lines", 2)),
+            max_chars_per_line=int(vc_raw.get("max_chars_per_line", 28)),
+        )
+
+    sh_raw = raw.get("sheets") or {}
+    cfg.sheets = SheetsConfig(
+        sheet_id=os.getenv("GOOGLE_SHEET_ID") or sh_raw.get("sheet_id") or "",
+        service_account_json=os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON") or sh_raw.get("service_account_json") or "",
+        clips_worksheet=sh_raw.get("clips_worksheet", "Clips"),
+        speakers_worksheet=sh_raw.get("speakers_worksheet", "UnknownSpeakers"),
+    )
+
+    wh_raw = raw.get("webhook") or {}
+    cfg.webhook_url = os.getenv("WEBHOOK_URL") or wh_raw.get("url") or ""
+    cfg.cache_dir = os.getenv("PODCLIP_CACHE_DIR") or raw.get("cache_dir") or ""
+    return cfg

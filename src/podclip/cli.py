@@ -1,0 +1,302 @@
+"""Podclip command-line interface."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from .config import load_config
+from .exporters import get_exporter
+from .ingest import EpisodeStateStore, fetch_rss_episodes
+from .manifest import ClipManifest, apply_review_csv, export_review_csv
+from .pipeline import analyze_episode
+from .sheets import pull_approvals_from_sheet, push_manifest_to_sheet
+from .voices import VoiceDB
+from .webhook import notify_webhook
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.backend:
+        cfg.transcribe.backend = args.backend
+    if args.model:
+        cfg.llm.model = args.model
+    if args.cache_dir:
+        cfg.cache_dir = args.cache_dir
+    if args.no_prefilter:
+        cfg.prefilter.enabled = False
+
+    target = args.input
+    from_rss = False
+    feed_url = None
+    guid = None
+    published_at = None
+    ep_id = args.episode_id
+    title = args.title
+
+    if args.rss:
+        episodes = fetch_rss_episodes(args.rss)
+        if not episodes:
+            print("No episodes found in RSS feed.", file=sys.stderr)
+            return 1
+        ep = episodes[0]  # --latest default
+        target = ep.media_url
+        from_rss = True
+        feed_url = args.rss
+        guid = ep.guid
+        published_at = ep.published_at
+        ep_id = ep_id or ep.episode_id
+        title = title or ep.title
+
+    if not target:
+        print("Either --input or --rss must be provided.", file=sys.stderr)
+        return 2
+
+    manifest = analyze_episode(
+        target,
+        cfg,
+        episode_id=ep_id,
+        title=title,
+        from_rss=from_rss,
+        feed_url=feed_url,
+        guid=guid,
+        published_at=published_at,
+        unknown_samples_dir=args.samples_dir,
+    )
+    out_path = manifest.save(args.out)
+    print(f"Saved clip manifest ({len(manifest.clips)} clips) -> {out_path}")
+    return 0
+
+
+def _cmd_backfill(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.backend:
+        cfg.transcribe.backend = args.backend
+    if args.cache_dir:
+        cfg.cache_dir = args.cache_dir
+    if args.no_prefilter:
+        cfg.prefilter.enabled = False
+
+    rss_url = args.rss or cfg.rss_url
+    if not rss_url:
+        print("RSS feed URL is required (--rss or podcast.rss_url in config).", file=sys.stderr)
+        return 2
+
+    state = EpisodeStateStore(args.state_file)
+    episodes = fetch_rss_episodes(rss_url)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    processed = 0
+    for ep in episodes:
+        if args.limit and processed >= args.limit:
+            break
+        if not args.force and state.is_processed(ep.guid):
+            continue
+        manifest = analyze_episode(
+            ep.media_url,
+            cfg,
+            episode_id=ep.episode_id,
+            title=ep.title,
+            from_rss=True,
+            feed_url=rss_url,
+            guid=ep.guid,
+            published_at=ep.published_at,
+        )
+        out_path = manifest.save(out_dir / f"{ep.episode_id}.clip_manifest.json")
+        state.mark_processed(ep.guid)
+        processed += 1
+        print(f"[{processed}] {ep.episode_id}: {len(manifest.clips)} clips -> {out_path}")
+
+    print(f"Backfill complete. Processed {processed} episode(s).")
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    manifest = ClipManifest.load(args.manifest)
+    exporter = get_exporter(args.mode)
+
+    media_path = Path(args.media) if args.media else (
+        Path(manifest.source.media_path) if manifest.source.media_path else None
+    )
+    clip_ids = [c.strip() for c in args.clip_ids.split(",") if c.strip()] if args.clip_ids else None
+
+    result = exporter.export(
+        manifest,
+        media_path,
+        Path(args.out),
+        config=cfg,
+        clip_ids=clip_ids,
+        only_approved=args.only_approved,
+        render=args.render,
+    )
+    print(f"Exported {len(result.exported_clips)} clip(s) via mode={result.mode} -> {result.out_dir}")
+
+    webhook_url = args.webhook_url or cfg.webhook_url
+    if webhook_url:
+        wh_res = notify_webhook(
+            webhook_url,
+            {
+                "mode": result.mode,
+                "episode_id": manifest.source.episode_id,
+                "out_dir": str(result.out_dir),
+                "exported_clips": result.exported_clips,
+            },
+        )
+        print(f"Webhook notified: {wh_res}")
+    return 0
+
+
+def _cmd_voice(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    db = VoiceDB(args.db_dir or cfg.voices.db_dir)
+
+    if args.voice_cmd == "enroll":
+        prof = db.enroll(
+            display_name=args.name,
+            default_role=args.role,
+            wav_path=args.audio,
+            speaker_id=args.speaker_id,
+            start=args.start,
+            end=args.end,
+        )
+        print(f"Enrolled voice '{prof.display_name}' (id={prof.speaker_id}, role={prof.default_role})")
+        return 0
+
+    if args.voice_cmd == "list":
+        profiles = db.list_profiles()
+        if not profiles:
+            print("No voices enrolled.")
+            return 0
+        for p in profiles:
+            print(f"- {p.speaker_id}: {p.display_name} (role={p.default_role}, dim={len(p.embedding)})")
+        return 0
+
+    return 2
+
+
+def _cmd_sheet(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    manifest = ClipManifest.load(args.manifest)
+
+    if args.sheet_cmd == "sync":
+        if args.direction in {"push", "both"}:
+            res = push_manifest_to_sheet(manifest, cfg.sheets)
+            print(f"Pushed to Google Sheet: {json.dumps(res)}")
+        if args.direction in {"pull", "both"}:
+            updated = pull_approvals_from_sheet(manifest, cfg.sheets)
+            manifest.save(args.manifest)
+            print(f"Pulled from Google Sheet: updated {updated} clip(s).")
+        return 0
+
+    if args.sheet_cmd == "export-csv":
+        out = export_review_csv(manifest, args.csv)
+        print(f"Exported local review CSV -> {out}")
+        return 0
+
+    if args.sheet_cmd == "import-csv":
+        updated = apply_review_csv(manifest, args.csv)
+        manifest.save(args.manifest)
+        print(f"Applied local review CSV: updated {updated} clip(s) in {args.manifest}")
+        return 0
+
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="podclip",
+        description="Podcast & video clip analyzer, Cold-Open scorer, and StoryPipe/9:16 exporter",
+    )
+    parser.add_argument("--config", default=None, help="Optional path to config.yaml")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # analyze
+    p_an = sub.add_parser("analyze", help="Analyze a single episode (local file, URL, or RSS)")
+    p_an.add_argument("--input", default=None, help="Local audio/video path, HTTP media URL, or YouTube URL")
+    p_an.add_argument("--rss", default=None, help="Podcast RSS feed URL (picks latest item)")
+    p_an.add_argument("--latest", action="store_true", help="Analyze the latest item from --rss")
+    p_an.add_argument("--out", required=True, help="Output path for clip_manifest.json")
+    p_an.add_argument("--episode-id", default=None, help="Override episode_id")
+    p_an.add_argument("--title", default=None, help="Override episode title")
+    p_an.add_argument("--backend", default=None, help="Transcription backend: auto|mlx|faster-whisper|mock")
+    p_an.add_argument("--model", default=None, help="Override LLM model")
+    p_an.add_argument("--cache-dir", default=None, help="Optional local audio cache directory")
+    p_an.add_argument("--samples-dir", default=None, help="Optional dir for unknown-speaker 5-10s WAV samples")
+    p_an.add_argument("--no-prefilter", action="store_true", help="Disable local audio energy pre-filter")
+    p_an.set_defaults(func=_cmd_analyze)
+
+    # backfill
+    p_bf = sub.add_parser("backfill", help="Batch-analyze episodes from an RSS feed with GUID deduplication")
+    p_bf.add_argument("--rss", default=None, help="Podcast RSS feed URL")
+    p_bf.add_argument("--out-dir", required=True, help="Directory for output clip_manifest.json files")
+    p_bf.add_argument("--cache-dir", default=None, help="Optional local audio cache dir (Mac backfill)")
+    p_bf.add_argument("--state-file", default=".podclip_state.json", help="GUID deduplication state file")
+    p_bf.add_argument("--limit", type=int, default=0, help="Max number of new episodes to process (0 = all)")
+    p_bf.add_argument("--force", action="store_true", help="Re-process already seen GUIDs")
+    p_bf.add_argument("--backend", default=None, help="Transcription backend")
+    p_bf.add_argument("--no-prefilter", action="store_true", help="Disable audio energy pre-filter")
+    p_bf.set_defaults(func=_cmd_backfill)
+
+    # export
+    p_ex = sub.add_parser("export", help="Export clips from clip_manifest.json via a pluggable exporter")
+    p_ex.add_argument("--manifest", required=True, help="Path to clip_manifest.json")
+    p_ex.add_argument("--media", default=None, help="Path to local audio/video file for WAV slicing")
+    p_ex.add_argument("--mode", required=True, choices=["storypipe", "video_clip"], help="Exporter mode")
+    p_ex.add_argument("--out", required=True, help="Output directory")
+    p_ex.add_argument("--clip-ids", default=None, help="Comma-separated clip_ids to export")
+    p_ex.add_argument("--only-approved", action="store_true", help="Only export clips with status='approved'")
+    p_ex.add_argument("--render", action="store_true", help="(video_clip v2) Render MP4 video")
+    p_ex.add_argument("--webhook-url", default=None, help="Optional n8n/Metricool webhook URL")
+    p_ex.set_defaults(func=_cmd_export)
+
+    # voice
+    p_vo = sub.add_parser("voice", help="Manage Stage 1 Voice-DB speaker embeddings")
+    p_vo.add_argument("--db-dir", default=None, help="Voice-DB directory (default: voices/)")
+    v_sub = p_vo.add_subparsers(dest="voice_cmd", required=True)
+
+    p_ve = v_sub.add_parser("enroll", help="Enroll a speaker embedding from a clean WAV sample")
+    p_ve.add_argument("--name", required=True, help="Speaker display name (e.g. 'Faruk-Spieler')")
+    p_ve.add_argument("--role", required=True, help="Default DnD role (e.g. 'Faruk', 'Gumo', 'Erzähler')")
+    p_ve.add_argument("--audio", required=True, help="Path to WAV sample")
+    p_ve.add_argument("--speaker-id", default=None, help="Optional custom speaker_id")
+    p_ve.add_argument("--start", type=float, default=None, help="Optional start seconds in WAV")
+    p_ve.add_argument("--end", type=float, default=None, help="Optional end seconds in WAV")
+    p_ve.set_defaults(func=_cmd_voice)
+
+    p_vl = v_sub.add_parser("list", help="List enrolled speakers in Voice-DB")
+    p_vl.set_defaults(func=_cmd_voice)
+
+    # sheet
+    p_sh = sub.add_parser("sheet", help="Sync clip_manifest.json with Google Sheets or local review CSV")
+    s_sub = p_sh.add_subparsers(dest="sheet_cmd", required=True)
+
+    p_ss = s_sub.add_parser("sync", help="Push/pull with Google Sheets (requires GOOGLE_SHEET_ID)")
+    p_ss.add_argument("--manifest", required=True, help="Path to clip_manifest.json")
+    p_ss.add_argument("--direction", choices=["push", "pull", "both"], default="both")
+    p_ss.set_defaults(func=_cmd_sheet)
+
+    p_sc1 = s_sub.add_parser("export-csv", help="Export candidates to a local review CSV (no Google Sheet needed)")
+    p_sc1.add_argument("--manifest", required=True, help="Path to clip_manifest.json")
+    p_sc1.add_argument("--csv", required=True, help="Output CSV path")
+    p_sc1.set_defaults(func=_cmd_sheet)
+
+    p_sc2 = s_sub.add_parser("import-csv", help="Apply Go/approved/rejected decisions from a local CSV")
+    p_sc2.add_argument("--manifest", required=True, help="Path to clip_manifest.json")
+    p_sc2.add_argument("--csv", required=True, help="Input review CSV path")
+    p_sc2.set_defaults(func=_cmd_sheet)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

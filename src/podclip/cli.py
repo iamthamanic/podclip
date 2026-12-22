@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .config import load_config
+from .config import load_config, parse_cast_overrides
 from .exporters import get_exporter
 from .ingest import EpisodeStateStore, fetch_rss_episodes
 from .manifest import ClipManifest, apply_review_csv, export_review_csv
@@ -28,6 +28,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     if args.no_prefilter:
         cfg.prefilter.enabled = False
 
+    overrides = parse_cast_overrides(args.cast_override)
+
     target = args.input
     from_rss = False
     feed_url = None
@@ -41,7 +43,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         if not episodes:
             print("No episodes found in RSS feed.", file=sys.stderr)
             return 1
-        ep = episodes[0]  # --latest default
+        ep = episodes[0]
         target = ep.media_url
         from_rss = True
         feed_url = args.rss
@@ -59,6 +61,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         cfg,
         episode_id=ep_id,
         title=title,
+        campaign_id=args.campaign,
+        cast_overrides=overrides,
+        podcast_mode=args.podcast_mode,
         from_rss=from_rss,
         feed_url=feed_url,
         guid=guid,
@@ -79,6 +84,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     if args.no_prefilter:
         cfg.prefilter.enabled = False
 
+    overrides = parse_cast_overrides(args.cast_override)
     rss_url = args.rss or cfg.rss_url
     if not rss_url:
         print("RSS feed URL is required (--rss or podcast.rss_url in config).", file=sys.stderr)
@@ -100,6 +106,9 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             cfg,
             episode_id=ep.episode_id,
             title=ep.title,
+            campaign_id=args.campaign,
+            cast_overrides=overrides,
+            podcast_mode=args.podcast_mode,
             from_rss=True,
             feed_url=rss_url,
             guid=ep.guid,
@@ -142,6 +151,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             {
                 "mode": result.mode,
                 "episode_id": manifest.source.episode_id,
+                "campaign_id": manifest.campaign_id,
                 "out_dir": str(result.out_dir),
                 "exported_clips": result.exported_clips,
             },
@@ -156,14 +166,30 @@ def _cmd_voice(args: argparse.Namespace) -> int:
 
     if args.voice_cmd == "enroll":
         prof = db.enroll(
-            display_name=args.name,
-            default_role=args.role,
+            speaker_name=args.speaker_name,
             wav_path=args.audio,
             speaker_id=args.speaker_id,
+            campaign_id=args.campaign,
+            character=args.character,
+            default_character=args.default_character,
             start=args.start,
             end=args.end,
         )
-        print(f"Enrolled voice '{prof.display_name}' (id={prof.speaker_id}, role={prof.default_role})")
+        print(
+            f"Enrolled real speaker '{prof.speaker_name}' (id={prof.speaker_id}, "
+            f"default_character={prof.default_character or prof.speaker_name}, "
+            f"campaigns={prof.campaign_characters})"
+        )
+        return 0
+
+    if args.voice_cmd == "bind":
+        prof = db.bind_character(
+            speaker_id=args.speaker_id,
+            character=args.character,
+            campaign_id=args.campaign,
+        )
+        scope = f"campaign '{args.campaign}'" if args.campaign else "default"
+        print(f"Bound speaker '{prof.speaker_name}' ({prof.speaker_id}) -> '{args.character}' ({scope})")
         return 0
 
     if args.voice_cmd == "list":
@@ -172,7 +198,11 @@ def _cmd_voice(args: argparse.Namespace) -> int:
             print("No voices enrolled.")
             return 0
         for p in profiles:
-            print(f"- {p.speaker_id}: {p.display_name} (role={p.default_role}, dim={len(p.embedding)})")
+            camps = ", ".join(f"{k}={v}" for k, v in sorted(p.campaign_characters.items())) or "-"
+            print(
+                f"- {p.speaker_id}: {p.speaker_name} "
+                f"(default={p.default_character or p.speaker_name}, campaigns=[{camps}], dim={len(p.embedding)})"
+            )
         return 0
 
     return 2
@@ -222,6 +252,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--out", required=True, help="Output path for clip_manifest.json")
     p_an.add_argument("--episode-id", default=None, help="Override episode_id")
     p_an.add_argument("--title", default=None, help="Override episode title")
+    p_an.add_argument("--campaign", default=None, help="Active campaign ID (e.g. vmd-k1, vmd-k2)")
+    p_an.add_argument(
+        "--cast-override",
+        action="append",
+        default=[],
+        help="Per-episode character override in format speaker_id=Character (repeatable)",
+    )
+    p_an.add_argument(
+        "--podcast-mode",
+        choices=["roleplay", "talk"],
+        default=None,
+        help="Override podcast mode: 'roleplay' (DnD/RPG characters + OOC) or 'talk' (character == speaker_name)",
+    )
     p_an.add_argument("--backend", default=None, help="Transcription backend: auto|mlx|faster-whisper|mock")
     p_an.add_argument("--model", default=None, help="Override LLM model")
     p_an.add_argument("--cache-dir", default=None, help="Optional local audio cache directory")
@@ -233,6 +276,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bf = sub.add_parser("backfill", help="Batch-analyze episodes from an RSS feed with GUID deduplication")
     p_bf.add_argument("--rss", default=None, help="Podcast RSS feed URL")
     p_bf.add_argument("--out-dir", required=True, help="Directory for output clip_manifest.json files")
+    p_bf.add_argument("--campaign", default=None, help="Active campaign ID for backfill episodes")
+    p_bf.add_argument(
+        "--cast-override",
+        action="append",
+        default=[],
+        help="Character override in format speaker_id=Character (repeatable)",
+    )
+    p_bf.add_argument("--podcast-mode", choices=["roleplay", "talk"], default=None, help="Override podcast mode")
     p_bf.add_argument("--cache-dir", default=None, help="Optional local audio cache dir (Mac backfill)")
     p_bf.add_argument("--state-file", default=".podclip_state.json", help="GUID deduplication state file")
     p_bf.add_argument("--limit", type=int, default=0, help="Max number of new episodes to process (0 = all)")
@@ -254,20 +305,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.set_defaults(func=_cmd_export)
 
     # voice
-    p_vo = sub.add_parser("voice", help="Manage Stage 1 Voice-DB speaker embeddings")
+    p_vo = sub.add_parser("voice", help="Manage Stage 1 Voice-DB real-speaker embeddings & campaign bindings")
     p_vo.add_argument("--db-dir", default=None, help="Voice-DB directory (default: voices/)")
     v_sub = p_vo.add_subparsers(dest="voice_cmd", required=True)
 
-    p_ve = v_sub.add_parser("enroll", help="Enroll a speaker embedding from a clean WAV sample")
-    p_ve.add_argument("--name", required=True, help="Speaker display name (e.g. 'Faruk-Spieler')")
-    p_ve.add_argument("--role", required=True, help="Default DnD role (e.g. 'Faruk', 'Gumo', 'Erzähler')")
+    p_ve = v_sub.add_parser("enroll", help="Enroll a real speaker embedding from a clean WAV sample")
+    p_ve.add_argument(
+        "--speaker-name",
+        "--name",
+        dest="speaker_name",
+        required=True,
+        help="Real human speaker's name (e.g. 'Max')",
+    )
+    p_ve.add_argument("--speaker-id", default=None, help="Optional stable real speaker_id (default: slug of name)")
+    p_ve.add_argument("--campaign", default=None, help="Optional campaign ID for character binding (e.g. 'vmd-k1')")
+    p_ve.add_argument(
+        "--character",
+        "--role",
+        dest="character",
+        default=None,
+        help="Character name spoken in --campaign (or default if no --campaign)",
+    )
+    p_ve.add_argument("--default-character", default=None, help="Optional fallback character across campaigns")
     p_ve.add_argument("--audio", required=True, help="Path to WAV sample")
-    p_ve.add_argument("--speaker-id", default=None, help="Optional custom speaker_id")
     p_ve.add_argument("--start", type=float, default=None, help="Optional start seconds in WAV")
     p_ve.add_argument("--end", type=float, default=None, help="Optional end seconds in WAV")
     p_ve.set_defaults(func=_cmd_voice)
 
-    p_vl = v_sub.add_parser("list", help="List enrolled speakers in Voice-DB")
+    p_vb = v_sub.add_parser("bind", help="Bind an existing real speaker to a character for a campaign (or default)")
+    p_vb.add_argument("--speaker-id", required=True, help="Real speaker_id in Voice-DB")
+    p_vb.add_argument("--character", required=True, help="Character name (e.g. 'Borum')")
+    p_vb.add_argument("--campaign", default=None, help="Campaign ID (omit to set default_character)")
+    p_vb.set_defaults(func=_cmd_voice)
+
+    p_vl = v_sub.add_parser("list", help="List enrolled real speakers and their campaign character bindings")
     p_vl.set_defaults(func=_cmd_voice)
 
     # sheet
@@ -284,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc1.add_argument("--csv", required=True, help="Output CSV path")
     p_sc1.set_defaults(func=_cmd_sheet)
 
-    p_sc2 = s_sub.add_parser("import-csv", help="Apply Go/approved/rejected decisions from a local CSV")
+    p_sc2 = s_sub.add_parser("import-csv", help="Apply Go/approved/rejected & character_overrides from a local CSV")
     p_sc2.add_argument("--manifest", required=True, help="Path to clip_manifest.json")
     p_sc2.add_argument("--csv", required=True, help="Input review CSV path")
     p_sc2.set_defaults(func=_cmd_sheet)

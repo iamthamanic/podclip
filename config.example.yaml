@@ -1,13 +1,39 @@
 # Podclip configuration example (copy to config.yaml)
 podcast:
   name: "Verprügelt mit Drachen"
+  # "roleplay" (DnD/RPG: real speaker -> character + NPC/Erzähler/OOC tagging)
+  # "talk"     (normal podcasts: character == speaker_name, skips RPG/OOC tagging)
+  mode: "roleplay"
   rss_url: ""
   language: "de"
+  campaign_id: "vmd-k1"
   known_roles:
     - "Faruk"
     - "Gumo"
     - "Erzähler"
     - "OOC"
+
+# Campaign-specific cast mappings (same real speaker_id can voice different characters per campaign)
+campaigns:
+  vmd-k1:
+    name: "VMD Kampagne 1"
+    mode: "roleplay"
+    cast:
+      max: "Faruk"
+      tim: "Gumo"
+      ben: "Erzähler"
+    extra_roles: ["Erzähler", "OOC"]
+  vmd-k2:
+    name: "VMD Kampagne 2"
+    mode: "roleplay"
+    cast:
+      max: "Borum"
+      tim: "Nira"
+      ben: "Erzähler"
+    extra_roles: ["Erzähler", "OOC"]
+  talk-special:
+    name: "Behind the Scenes Talk"
+    mode: "talk"
 
 llm:
   base_url: "https://ollama.com/v1"
@@ -43,6 +69,9 @@ storypipe:
     Faruk:
       rig: "faruk_rig"
       species: "human"
+    Borum:
+      rig: "borum_rig"
+      species: "dwarf"
     Gumo:
       rig: "gumo_rig"
       species: "goblin"

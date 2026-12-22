@@ -1,5 +1,6 @@
 """Optional Google Sheets sync for review/approval UI.
 
+Exposes campaign_id, real speaker_name, spoken character, and character_overrides columns.
 Requires GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON (file path or inline JSON string).
 If not configured, Podclip works completely offline via clip_manifest.json and local CSV review.
 """
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import SheetsConfig
-from .manifest import ClipManifest, ClipStatus
+from .manifest import ClipManifest, ClipStatus, apply_character_overrides_to_clip
 
 
 def _load_service_account_dict(raw_value: str) -> dict[str, Any]:
@@ -56,11 +57,15 @@ def push_manifest_to_sheet(manifest: ClipManifest, cfg: SheetsConfig) -> dict[st
 
     clip_headers = [
         "episode_id",
+        "campaign_id",
         "clip_id",
         "status",
         "score",
         "title",
         "reason",
+        "speaker_name",
+        "character",
+        "character_overrides",
         "has_cold_open",
         "visual_cues",
         "start",
@@ -81,15 +86,23 @@ def push_manifest_to_sheet(manifest: ClipManifest, cfg: SheetsConfig) -> dict[st
         lines = clip.ordered_lines()
         start = min((ln.start for ln in clip.lines), default=0.0)
         end = max((ln.end for ln in clip.lines), default=0.0)
-        preview = " / ".join(f"{ln.role}: {ln.text}" for ln in lines[:3])[:240]
+        speakers = ", ".join(dict.fromkeys(ln.speaker_name for ln in lines if ln.speaker_name))
+        characters = ", ".join(dict.fromkeys(ln.effective_character for ln in lines if ln.effective_character))
+        preview = " / ".join(
+            f"{ln.speaker_name} ({ln.effective_character}): {ln.text}" for ln in lines[:3]
+        )[:240]
         ws_clips.append_row(
             [
                 manifest.source.episode_id,
+                manifest.campaign_id or "",
                 clip.clip_id,
                 clip.status,
                 round(clip.score, 2),
                 clip.title,
                 clip.reason,
+                speakers,
+                characters,
+                "",
                 "yes" if clip.cold_open else "no",
                 len(clip.visual_cues),
                 round(start, 2),
@@ -101,12 +114,13 @@ def push_manifest_to_sheet(manifest: ClipManifest, cfg: SheetsConfig) -> dict[st
 
     spk_headers = [
         "episode_id",
+        "campaign_id",
         "temp_speaker_id",
         "sample_start",
         "sample_end",
         "sample_url_or_path",
-        "resolved_name",
-        "resolved_role",
+        "resolved_speaker_name",
+        "resolved_character",
     ]
     ws_spk = _get_or_create_worksheet(ss, cfg.speakers_worksheet, spk_headers)
     existing_spk = {
@@ -122,12 +136,13 @@ def push_manifest_to_sheet(manifest: ClipManifest, cfg: SheetsConfig) -> dict[st
         ws_spk.append_row(
             [
                 manifest.source.episode_id,
+                manifest.campaign_id or "",
                 unk.temp_speaker_id,
                 unk.sample_start,
                 unk.sample_end,
                 unk.sample_url or unk.sample_path or "",
                 unk.resolved_name or "",
-                unk.resolved_role or "",
+                unk.resolved_character or unk.resolved_role or "",
             ]
         )
         pushed_speakers += 1
@@ -136,12 +151,13 @@ def push_manifest_to_sheet(manifest: ClipManifest, cfg: SheetsConfig) -> dict[st
 
 
 def pull_approvals_from_sheet(manifest: ClipManifest, cfg: SheetsConfig) -> int:
-    """Pull rows marked 'Go' / 'approved' / 'rejected' from Google Sheets into manifest."""
+    """Pull rows marked 'Go'/'approved'/'rejected' and optional character_overrides from Google Sheets."""
     ss = _open_spreadsheet(cfg)
     ws_clips = ss.worksheet(cfg.clips_worksheet)
     rows = ws_clips.get_all_records()
 
     decisions: dict[str, ClipStatus] = {}
+    overrides: dict[str, str] = {}
     for row in rows:
         if str(row.get("episode_id", "")).strip() != manifest.source.episode_id:
             continue
@@ -151,10 +167,19 @@ def pull_approvals_from_sheet(manifest: ClipManifest, cfg: SheetsConfig) -> int:
             decisions[cid] = "approved"
         elif raw in {"reject", "rejected", "no", "skip"}:
             decisions[cid] = "rejected"
+        ov = str(row.get("character_overrides", "")).strip()
+        if ov:
+            overrides[cid] = ov
 
     updated = 0
     for clip in manifest.clips:
+        changed = False
         if clip.clip_id in decisions and clip.status != decisions[clip.clip_id]:
             clip.status = decisions[clip.clip_id]
+            changed = True
+        if clip.clip_id in overrides:
+            if apply_character_overrides_to_clip(clip, overrides[clip.clip_id]) > 0:
+                changed = True
+        if changed:
             updated += 1
     return updated

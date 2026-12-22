@@ -11,7 +11,6 @@ from typing import Any
 
 from .manifest import ClipLine, WordTiming
 
-# Matches StoryPipe align.py WORD_RE (unicode letters/digits with apostrophes/hyphens)
 WORD_RE = re.compile(r"[^\W_](?:[^\W_]|['’\-])*")
 
 DEFAULT_CAPTION_CONFIG: dict[str, Any] = {
@@ -107,7 +106,6 @@ def chunk_words(words: list[dict[str, Any]], cap: dict[str, Any] | None = None) 
         else:
             chunks.append(cur)
 
-    # Rebalance: avoid a trailing 1-word chunk when splitting evenly fits
     out: list[list[dict[str, Any]]] = []
     for c in chunks:
         if (
@@ -126,7 +124,6 @@ def chunk_words(words: list[dict[str, Any]], cap: dict[str, Any] | None = None) 
 
 
 def _interpolate_word_timings(line: ClipLine) -> list[WordTiming]:
-    """Fallback linear word timings if a line has text but no word-level timestamps."""
     raw_words = line.text.split()
     if not raw_words:
         return []
@@ -185,7 +182,7 @@ def build_caption_chunks(
                     word_start=grp[0]["idx"],
                     word_end=grp[-1]["idx"] + 1,
                     emphasis="punch" if is_punch else "normal",
-                    speaker=ln.role,
+                    speaker=ln.effective_character,
                     line_id=ln.line_id,
                 )
             )

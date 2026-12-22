@@ -1,12 +1,7 @@
 """StoryPipe v3 Exporter (v1, fully implemented).
 
-Produces:
-- Clean per-line WAV takes via ffmpeg (PCM16 mono, 48 kHz — StoryPipe canonical format)
-- Cold-Open lines prepended in playback order if present
-- StoryPipe v3 episode.plan.json (valid against episode_plan.v3.schema.json)
-- StoryPipe v1 voice registry JSONs (registry/voices/<voice_id>.json) using provider="import"
-  and provider_config.takes = {line_id: project-relative wav}
-- metadata.json for downstream n8n / automation
+Uses each line's spoken character (falling back to role / speaker_name) for StoryPipe cast binding,
+while recording real speaker_id + speaker_name provenance in metadata.json and voice approval notes.
 """
 from __future__ import annotations
 
@@ -141,7 +136,9 @@ class StoryPipeExporter(Exporter):
         config: PodclipConfig,
     ) -> dict[str, Any]:
         sp_cfg = config.storypipe
-        ordered_lines: list[ClipLine] = clip.ordered_lines(exclude_ooc=sp_cfg.exclude_ooc)
+        is_talk = manifest.metadata.get("podcast_mode") == "talk"
+        exclude_ooc = False if is_talk else sp_cfg.exclude_ooc
+        ordered_lines: list[ClipLine] = clip.ordered_lines(exclude_ooc=exclude_ooc)
         if not ordered_lines:
             raise ValueError(f"Clip {clip.clip_id} has no exportable lines (after OOC filtering).")
 
@@ -155,33 +152,37 @@ class StoryPipeExporter(Exporter):
         artifacts: list[str] = []
         lang_tag = _bcp47(manifest.source.language)
 
-        # Build cast + voice_profile mapping + slice WAV takes per line
         cast: dict[str, dict[str, Any]] = {}
         takes_by_voice: dict[str, dict[str, str]] = {}
         voice_display: dict[str, str] = {}
+        voice_real_speakers: dict[str, set[str]] = {}
         actors: list[dict[str, Any]] = []
         plan_lines: list[dict[str, Any]] = []
         plan_shots: list[dict[str, Any]] = []
+        line_provenance: list[dict[str, Any]] = []
 
-        role_order: list[str] = []
+        char_order: list[str] = []
         for idx, ln in enumerate(ordered_lines, start=1):
-            role = ln.role.strip() or "Speaker"
-            role_slug = slugify_id(role.lower())
-            voice_id = slugify_id(f"import_{role_slug}")
+            character = ln.effective_character
+            char_slug = slugify_id(character.lower())
+            voice_id = slugify_id(f"import_{char_slug}")
 
-            if role not in cast:
-                role_order.append(role)
-                rig_cfg = sp_cfg.role_rigs.get(role) or {
-                    "rig": slugify_id(f"{role_slug}_rig"),
+            if character not in cast:
+                char_order.append(character)
+                rig_cfg = sp_cfg.role_rigs.get(character) or {
+                    "rig": slugify_id(f"{char_slug}_rig"),
                     "species": "human",
                 }
-                cast[role] = {
+                cast[character] = {
                     "rig": slugify_id(rig_cfg["rig"]),
                     "species": rig_cfg.get("species", "human"),
                     "voice_profile": voice_id,
                 }
                 takes_by_voice[voice_id] = {}
-                voice_display[voice_id] = f"{role} (Podclip Import)"
+                voice_display[voice_id] = f"{character} (Podclip Import)"
+                voice_real_speakers[voice_id] = set()
+
+            voice_real_speakers[voice_id].add(f"{ln.speaker_name} [{ln.speaker_id}]")
 
             sp_line_id = slugify_id(ln.line_id or f"L{idx:03d}")
             wav_rel = f"takes/{sp_line_id}.wav"
@@ -199,7 +200,7 @@ class StoryPipeExporter(Exporter):
             plan_lines.append(
                 {
                     "id": sp_line_id,
-                    "speaker": role,
+                    "speaker": character,
                     "text": ln.text.strip(),
                     "performance": ln.performance or "neutral",
                 }
@@ -209,24 +210,34 @@ class StoryPipeExporter(Exporter):
                     "id": f"S{idx:03d}",
                     "line_id": sp_line_id,
                     "camera": sp_cfg.default_camera,
-                    "focus": role,
+                    "focus": character,
                     "transition": "hard_cut",
                 }
             )
+            line_provenance.append(
+                {
+                    "line_id": sp_line_id,
+                    "speaker_id": ln.speaker_id,
+                    "speaker_name": ln.speaker_name,
+                    "character": character,
+                    "role": ln.role,
+                    "is_cold_open": ln.is_cold_open,
+                    "wav": wav_rel,
+                }
+            )
 
-        for r_idx, role in enumerate(role_order):
+        for r_idx, character in enumerate(char_order):
             view, pos = DEFAULT_ACTOR_SLOTS[r_idx % len(DEFAULT_ACTOR_SLOTS)]
             actors.append(
                 {
-                    "id": slugify_id(f"actor_{role.lower()}"),
-                    "role": role,
+                    "id": slugify_id(f"actor_{character.lower()}"),
+                    "role": character,
                     "view": view,
                     "position": pos,
                     "scale": 1.0,
                 }
             )
 
-        # StoryPipe v3 episode.plan.json (additionalProperties: false compliant; visual_cues unused here)
         episode_plan: dict[str, Any] = {
             "schema_version": "3.3",
             "kind": "storypipe.episode_plan",
@@ -261,10 +272,10 @@ class StoryPipeExporter(Exporter):
         )
         artifacts.append(str(plan_path))
 
-        # StoryPipe v1 voice registry JSONs for ImportProvider
         now_utc = datetime.now(timezone.utc).isoformat()
         voice_files: list[str] = []
         for voice_id, takes_map in takes_by_voice.items():
+            real_spks = ", ".join(sorted(voice_real_speakers[voice_id]))
             voice_entry = {
                 "schema_version": "1.0",
                 "kind": "storypipe.voice",
@@ -277,7 +288,10 @@ class StoryPipeExporter(Exporter):
                     "status": "approved",
                     "by": "podclip",
                     "at": now_utc,
-                    "note": f"Auto-generated import takes from {manifest.source.episode_id}/{clip.clip_id}",
+                    "note": (
+                        f"Auto-generated import takes from {manifest.source.episode_id}/{clip.clip_id} "
+                        f"(real speaker(s): {real_spks})"
+                    ),
                 },
                 "provider_config": {
                     "takes": takes_map,
@@ -293,15 +307,18 @@ class StoryPipeExporter(Exporter):
             voice_files.append(str(v_path))
             artifacts.append(str(v_path))
 
-        # Companion metadata.json for n8n / automation
         meta = {
             "mode": self.name,
             "episode_id": manifest.source.episode_id,
+            "campaign_id": manifest.campaign_id,
+            "podcast_mode": manifest.metadata.get("podcast_mode", "roleplay"),
             "clip_id": clip.clip_id,
             "title": clip.title,
             "score": clip.score,
             "reason": clip.reason,
             "has_cold_open": clip.cold_open is not None,
+            "cast_map": manifest.cast_map,
+            "line_provenance": line_provenance,
             "episode_plan_path": str(plan_path),
             "voice_registry_paths": voice_files,
             "tags": clip.metadata.get("tags", []),

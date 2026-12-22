@@ -1,12 +1,4 @@
-"""Video Clip Exporter (v2 interface + StoryPipe word-chunk captions + visual_cues contract).
-
-Prepares a complete 9:16 OpusClip-style bundle from ClipManifest:
-- captions.json & captions.srt (using StoryPipe's ported word-chunk caption algorithm)
-- video_clip_plan.json (9:16 geometry, ordered Cold-Open + main segments, visual_cues)
-- metadata.json (social title, caption_copy, tags, visual_cues, planned mp4 path — NO direct social APIs)
-
-Actual 9:16 FFmpeg crop / face-tracking video rendering is scheduled for v2 (pass render=True to see NotImplementedError).
-"""
+"""Video Clip Exporter (v2 interface + StoryPipe word-chunk captions + visual_cues + speaker provenance)."""
 from __future__ import annotations
 
 import json
@@ -93,11 +85,23 @@ class VideoClipExporter(Exporter):
 
         visual_cues_data = [asdict(vc) for vc in clip.visual_cues]
         planned_mp4_path = clip_dir / f"{clip_slug}.mp4"
+        line_provenance = [
+            {
+                "line_id": ln.line_id,
+                "speaker_id": ln.speaker_id,
+                "speaker_name": ln.speaker_name,
+                "character": ln.effective_character,
+                "role": ln.role,
+            }
+            for ln in ordered_lines
+        ]
 
         plan = {
             "schema_version": "1.0",
             "mode": self.name,
             "status": "plan_only_v2_pending",
+            "campaign_id": manifest.campaign_id,
+            "podcast_mode": manifest.metadata.get("podcast_mode", "roleplay"),
             "aspect_ratio": vc_cfg.aspect_ratio,
             "resolution": {"width": vc_cfg.width, "height": vc_cfg.height},
             "source_media": str(media_path) if media_path else manifest.source.media_url,
@@ -105,6 +109,8 @@ class VideoClipExporter(Exporter):
             "segments": [asdict(s) for s in clip.segments],
             "has_cold_open": clip.cold_open is not None,
             "visual_cues": visual_cues_data,
+            "cast_map": manifest.cast_map,
+            "line_provenance": line_provenance,
             "captions_json": str(captions_json_path),
             "captions_srt": str(captions_srt_path),
         }
@@ -117,12 +123,16 @@ class VideoClipExporter(Exporter):
         metadata = {
             "mode": self.name,
             "episode_id": manifest.source.episode_id,
+            "campaign_id": manifest.campaign_id,
+            "podcast_mode": manifest.metadata.get("podcast_mode", "roleplay"),
             "clip_id": clip.clip_id,
             "title": clip.title,
             "score": clip.score,
             "reason": clip.reason,
             "tags": clip.metadata.get("tags", []),
             "caption_copy": clip.metadata.get("caption_copy", ""),
+            "cast_map": manifest.cast_map,
+            "line_provenance": line_provenance,
             "visual_cues": visual_cues_data,
             "planned_output_mp4": str(planned_mp4_path),
             "captions_srt": str(captions_srt_path),

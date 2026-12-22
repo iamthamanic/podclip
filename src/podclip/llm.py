@@ -1,4 +1,4 @@
-"""Swappable LLM provider for Stage 2 role tagging, viral clip scoring, Cold-Open hooks, and visual_cues.
+"""Swappable LLM provider for Stage 2 character/role tagging, viral clip scoring, Cold-Open hooks, and visual_cues.
 
 Supports:
 - Ollama Cloud (default: glm-5.3-flash via OpenAI-compatible /chat/completions)
@@ -128,14 +128,13 @@ class LLMClient:
         transport: Callable[[str, str], str] | None = None,
     ) -> None:
         self.config = config
-        self._transport = transport  # Optional injectable callable(system_prompt, user_prompt) -> str for tests
+        self._transport = transport
 
     def complete(self, system_prompt: str, user_prompt: str) -> str:
         if self._transport is not None:
             return self._transport(system_prompt, user_prompt)
 
         base = self.config.base_url.rstrip("/")
-        # Native Gemini REST endpoint detection (if user configures generativelanguage without /openai)
         if "generativelanguage.googleapis.com" in base and "/openai" not in base:
             return self._complete_gemini_native(base, system_prompt, user_prompt)
         return self._complete_openai_compat(base, system_prompt, user_prompt)
@@ -182,12 +181,20 @@ class LLMClient:
         segments: list[TranscriptSegment],
         *,
         known_roles: list[str],
-        speaker_hints: dict[str, str] | None = None,
+        speaker_hints: dict[str, Any] | None = None,
+        campaign_id: str | None = None,
     ) -> dict[str, str]:
-        """Stage 2: Tag each transcript segment as Faruk, Gumo, NPC:<Name>, Erzähler, or OOC."""
+        """Stage 2 (roleplay mode): Tag each segment with its active spoken character (or NPC:<Name>, Erzähler, OOC).
+
+        Receives real speaker names + active campaign/episode character hints from Stage 1 Voice-DB,
+        while allowing mid-episode character switches and NPC voices.
+        """
         system_prompt = (
-            "Du bist ein präziser Rollen-Tagger für deutsche Tabletop-RPG / DnD-Podcasts "
-            "(z. B. Verprügelt mit Drachen). Antworte ausschließlich mit validem JSON."
+            "Du bist ein präziser Charakter- und Rollen-Tagger für deutsche Tabletop-RPG / DnD-Podcasts "
+            "(z. B. Verprügelt mit Drachen). Trenne strikt zwischen dem echten Sprecher (Mensch) und dem "
+            "gesprochenen Charakter (Figur). Ein Sprecher kann im Verlauf einer Folge auch kurzzeitig den "
+            "Charakter wechseln, einen NPC sprechen ('NPC:<Name>'), als 'Erzähler' sprechen oder 'OOC' "
+            "(Würfel-/Regel-/Off-Topic-Talk) sein. Antworte ausschließlich mit validem JSON."
         )
         role_map: dict[str, str] = {}
         chunks = chunk_transcript(
@@ -197,22 +204,43 @@ class LLMClient:
         )
         for ch in chunks:
             lines_text = "\n".join(
-                f"{s.segment_id} [{s.start:.2f}-{s.end:.2f}] ({s.speaker_id}): {s.text}"
+                f"{s.segment_id} [{s.start:.2f}-{s.end:.2f}] ({self._format_speaker_label(s.speaker_id, speaker_hints)}): {s.text}"
                 for s in ch.segments
             )
+            camp_line = f"Aktive Kampagne: {campaign_id}\n" if campaign_id else ""
             user_prompt = (
-                f"Bekannte Hauptrollen: {', '.join(known_roles)}.\n"
-                f"Sprecher-Hinweise aus Voice-DB: {json.dumps(speaker_hints or {}, ensure_ascii=False)}.\n"
-                "Tagge jede segment_id als eine der bekannten Rollen (z. B. 'Faruk', 'Gumo', 'Erzähler'), "
-                "als 'NPC:<Name>' für Nebenfiguren, oder als 'OOC' für Regel-/Würfel-/Off-Topic-Talk.\n"
+                f"{camp_line}"
+                f"Bekannte Hauptcharaktere/Rollen: {', '.join(known_roles)}.\n"
+                f"Echte Sprecher & Standard-Charakter-Hinweise (Voice-DB/Cast): {json.dumps(speaker_hints or {}, ensure_ascii=False)}.\n"
+                "Tagge jede segment_id mit dem tatsächlich gesprochenen Charakter in dieser Zeile "
+                "(z. B. 'Faruk', 'Borum', 'Gumo', 'Erzähler', 'NPC:<Name>' für Nebenfiguren, oder 'OOC').\n"
                 'Gib JSON zurück im Format: {"roles": {"seg_0001": "Erzähler", ...}}\n\n'
                 f"Transkript:\n{lines_text}"
             )
             raw = self.complete(system_prompt, user_prompt)
             parsed = extract_json_payload(raw)
-            for sid, role in (parsed.get("roles") or {}).items():
-                role_map[str(sid)] = str(role).strip()
+
+            # Accept {"roles": {...}}, {"characters": {...}}, or {"lines": {sid: {"character": ...}}}
+            raw_map = parsed.get("roles") or parsed.get("characters") or parsed.get("lines") or {}
+            for sid, val in raw_map.items():
+                if isinstance(val, dict):
+                    chosen = val.get("character") or val.get("role") or ""
+                else:
+                    chosen = str(val)
+                if str(chosen).strip():
+                    role_map[str(sid)] = str(chosen).strip()
         return role_map
+
+    @staticmethod
+    def _format_speaker_label(raw_spk_id: str, speaker_hints: dict[str, Any] | None) -> str:
+        if not speaker_hints or raw_spk_id not in speaker_hints:
+            return raw_spk_id
+        hint = speaker_hints[raw_spk_id]
+        if isinstance(hint, dict):
+            sname = hint.get("speaker_name") or raw_spk_id
+            ch = hint.get("character") or ""
+            return f"{sname} -> {ch}" if ch and ch != sname else sname
+        return f"{raw_spk_id}: {hint}"
 
     def score_clips(
         self,
@@ -221,6 +249,8 @@ class LLMClient:
         *,
         episode_title: str,
         energy_windows: list[EnergyWindow] | None = None,
+        speaker_info: dict[str, dict[str, str]] | None = None,
+        podcast_mode: str = "roleplay",
     ) -> list[ClipCandidate]:
         """Score viral clip candidates, suggest Cold-Open hooks, and emit optional visual_cues."""
         system_prompt = (
@@ -238,6 +268,7 @@ class LLMClient:
         seg_by_id = {s.segment_id: s for s in segments}
         all_candidates: list[ClipCandidate] = []
         seen_keys: set[tuple[str, ...]] = set()
+        info_map = speaker_info or {}
 
         chunks = chunk_transcript(
             segments,
@@ -250,13 +281,64 @@ class LLMClient:
             for w in (energy_windows or [])[:15]
         ]
 
+        def _build_line(line_id: str, seg: TranscriptSegment, is_cold_open: bool) -> ClipLine:
+            s_meta = info_map.get(seg.speaker_id) or {}
+            canon_spk_id = s_meta.get("speaker_id") or seg.speaker_id
+            real_name = s_meta.get("speaker_name") or canon_spk_id
+            default_char = s_meta.get("character") or real_name
+
+            if podcast_mode == "talk":
+                # In talk podcasts, character is always the real speaker name; no RPG/OOC tagging.
+                return ClipLine(
+                    line_id=line_id,
+                    speaker_id=canon_spk_id,
+                    speaker_name=real_name,
+                    character=real_name,
+                    role=real_name,
+                    text=seg.text,
+                    start=seg.start,
+                    end=seg.end,
+                    words=list(seg.words),
+                    is_cold_open=is_cold_open,
+                )
+
+            tagged = (roles.get(seg.segment_id) or default_char).strip()
+            if tagged.upper() == "OOC":
+                return ClipLine(
+                    line_id=line_id,
+                    speaker_id=canon_spk_id,
+                    speaker_name=real_name,
+                    character=None,
+                    role="OOC",
+                    text=seg.text,
+                    start=seg.start,
+                    end=seg.end,
+                    words=list(seg.words),
+                    is_cold_open=is_cold_open,
+                )
+            return ClipLine(
+                line_id=line_id,
+                speaker_id=canon_spk_id,
+                speaker_name=real_name,
+                character=tagged,
+                role=tagged,
+                text=seg.text,
+                start=seg.start,
+                end=seg.end,
+                words=list(seg.words),
+                is_cold_open=is_cold_open,
+            )
+
         for ch in chunks:
             transcript_block = "\n".join(
-                f"{s.segment_id} [{s.start:.2f}-{s.end:.2f}] {roles.get(s.segment_id, s.speaker_id)}: {s.text}"
+                f"{s.segment_id} [{s.start:.2f}-{s.end:.2f}] "
+                f"{(info_map.get(s.speaker_id) or {}).get('speaker_name', s.speaker_id)}"
+                f" ({roles.get(s.segment_id, (info_map.get(s.speaker_id) or {}).get('character', s.speaker_id))}): {s.text}"
                 for s in ch.segments
             )
             user_prompt = (
                 f"Episode: {episode_title}\n"
+                f"Podcast-Modus: {podcast_mode}\n"
                 f"Audio-Energie-/Lach-Peaks (Hinweise): {json.dumps(energy_hint, ensure_ascii=False)}\n\n"
                 "Gib JSON zurück im Format:\n"
                 "{\n"
@@ -298,21 +380,10 @@ class LLMClient:
                 clip_idx = len(all_candidates) + 1
                 clip_id = f"clip_{clip_idx:03d}"
 
-                main_lines: list[ClipLine] = []
-                for li, sid in enumerate(seg_ids, start=1):
-                    s = seg_by_id[sid]
-                    main_lines.append(
-                        ClipLine(
-                            line_id=f"{clip_id}_L{li:03d}",
-                            speaker_id=s.speaker_id,
-                            role=roles.get(sid, s.speaker_id),
-                            text=s.text,
-                            start=s.start,
-                            end=s.end,
-                            words=list(s.words),
-                            is_cold_open=False,
-                        )
-                    )
+                main_lines = [
+                    _build_line(f"{clip_id}_L{li:03d}", seg_by_id[sid], is_cold_open=False)
+                    for li, sid in enumerate(seg_ids, start=1)
+                ]
 
                 cold_open_obj: ColdOpen | None = None
                 segments_list: list[ClipSegment] = []
@@ -321,16 +392,7 @@ class LLMClient:
                     co_ids = [str(sid) for sid in co_raw["segment_ids"] if str(sid) in seg_by_id]
                     if co_ids:
                         co_lines = [
-                            ClipLine(
-                                line_id=f"{clip_id}_CO{ci:02d}",
-                                speaker_id=seg_by_id[sid].speaker_id,
-                                role=roles.get(sid, seg_by_id[sid].speaker_id),
-                                text=seg_by_id[sid].text,
-                                start=seg_by_id[sid].start,
-                                end=seg_by_id[sid].end,
-                                words=list(seg_by_id[sid].words),
-                                is_cold_open=True,
-                            )
+                            _build_line(f"{clip_id}_CO{ci:02d}", seg_by_id[sid], is_cold_open=True)
                             for ci, sid in enumerate(co_ids, start=1)
                         ]
                         co_start = min(ln.start for ln in co_lines)

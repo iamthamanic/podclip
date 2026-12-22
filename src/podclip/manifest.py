@@ -1,4 +1,9 @@
-"""Neutral intermediate format (clip_manifest.json) decoupling analysis from exporters."""
+"""Neutral intermediate format (clip_manifest.json) decoupling analysis from exporters.
+
+Explicitly tracks BOTH:
+- Real speaker: speaker_id, speaker_name (human voice in Voice-DB)
+- Spoken character: character (active character in this campaign/episode/line, or same as speaker_name in talk mode)
+"""
 from __future__ import annotations
 
 import csv
@@ -25,13 +30,37 @@ class WordTiming:
 class ClipLine:
     line_id: str
     speaker_id: str
-    role: str
-    text: str
-    start: float
-    end: float
+    role: str = ""
+    text: str = ""
+    start: float = 0.0
+    end: float = 0.0
     words: list[WordTiming] = field(default_factory=list)
     is_cold_open: bool = False
     performance: str = "neutral"
+    speaker_name: str = ""
+    character: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.speaker_name:
+            self.speaker_name = self.speaker_id
+        # Keep role and character consistent & backward-compatible
+        if self.role.upper() == "OOC":
+            if self.character and self.character.upper() == "OOC":
+                self.character = None
+        else:
+            if self.character is None and self.role:
+                self.character = self.role
+            elif not self.role:
+                self.role = self.character or self.speaker_name
+
+    @property
+    def is_ooc(self) -> bool:
+        return self.role.upper() == "OOC" or (self.character or "").upper() == "OOC"
+
+    @property
+    def effective_character(self) -> str:
+        """Character label to display/bind (falls back to role, then speaker_name)."""
+        return (self.character or self.role or self.speaker_name or self.speaker_id).strip()
 
 
 @dataclass
@@ -77,11 +106,11 @@ class ClipCandidate:
         ordered: list[ClipLine] = []
         if self.cold_open and self.cold_open.lines:
             for ln in self.cold_open.lines:
-                if exclude_ooc and ln.role.upper() == "OOC":
+                if exclude_ooc and ln.is_ooc:
                     continue
                 ordered.append(ln)
         for ln in self.lines:
-            if exclude_ooc and ln.role.upper() == "OOC":
+            if exclude_ooc and ln.is_ooc:
                 continue
             ordered.append(ln)
         return ordered
@@ -95,6 +124,7 @@ class UnknownSpeaker:
     sample_path: str | None = None
     sample_url: str | None = None
     resolved_name: str | None = None
+    resolved_character: str | None = None
     resolved_role: str | None = None
 
 
@@ -110,6 +140,7 @@ class MediaSource:
     feed_url: str | None = None
     guid: str | None = None
     published_at: str | None = None
+    campaign_id: str | None = None
 
 
 @dataclass
@@ -117,8 +148,16 @@ class ClipManifest:
     source: MediaSource
     clips: list[ClipCandidate] = field(default_factory=list)
     unknown_speakers: list[UnknownSpeaker] = field(default_factory=list)
+    campaign_id: str | None = None
+    cast_map: dict[str, dict[str, str]] = field(default_factory=dict)  # speaker_id -> {speaker_name, character}
     metadata: dict[str, Any] = field(default_factory=dict)
     schema_version: str = MANIFEST_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.campaign_id and not self.source.campaign_id:
+            self.source.campaign_id = self.campaign_id
+        elif self.source.campaign_id and not self.campaign_id:
+            self.campaign_id = self.source.campaign_id
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -134,7 +173,7 @@ class ClipManifest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ClipManifest:
-        src_d = data["source"]
+        src_d = dict(data["source"])
         source = MediaSource(**src_d)
 
         def _parse_line(ld: dict[str, Any]) -> ClipLine:
@@ -142,7 +181,9 @@ class ClipManifest:
             return ClipLine(
                 line_id=ld["line_id"],
                 speaker_id=ld["speaker_id"],
-                role=ld["role"],
+                speaker_name=ld.get("speaker_name") or ld["speaker_id"],
+                character=ld.get("character"),
+                role=ld.get("role", ""),
                 text=ld["text"],
                 start=float(ld["start"]),
                 end=float(ld["end"]),
@@ -191,10 +232,17 @@ class ClipManifest:
             )
 
         unknowns = [UnknownSpeaker(**u) for u in data.get("unknown_speakers", [])]
+        raw_cast = {
+            str(k): {str(ik): str(iv) for ik, iv in v.items()}
+            for k, v in (data.get("cast_map") or {}).items()
+            if isinstance(v, dict)
+        }
         return cls(
             source=source,
             clips=clips,
             unknown_speakers=unknowns,
+            campaign_id=data.get("campaign_id") or source.campaign_id,
+            cast_map=raw_cast,
             metadata=dict(data.get("metadata", {})),
             schema_version=data.get("schema_version", MANIFEST_SCHEMA_VERSION),
         )
@@ -208,17 +256,55 @@ class ClipManifest:
         return [c for c in self.clips if c.status == "approved"]
 
 
+def apply_character_overrides_to_clip(clip: ClipCandidate, raw_overrides: str) -> int:
+    """Apply semicolon-separated overrides like 'max=Borum;clip_001_L002=NPC:Wirt' to clip lines."""
+    if not raw_overrides or not raw_overrides.strip():
+        return 0
+    mapping: dict[str, str] = {}
+    for pair in raw_overrides.split(";"):
+        pair = pair.strip()
+        if "=" not in pair:
+            continue
+        k, v = pair.split("=", 1)
+        if k.strip() and v.strip():
+            mapping[k.strip()] = v.strip()
+    if not mapping:
+        return 0
+
+    changed = 0
+    all_lines = list(clip.lines) + (list(clip.cold_open.lines) if clip.cold_open else [])
+    for ln in all_lines:
+        new_char = (
+            mapping.get(ln.line_id)
+            or mapping.get(ln.speaker_id)
+            or mapping.get(ln.speaker_name)
+        )
+        if new_char:
+            if new_char.upper() == "OOC":
+                ln.role = "OOC"
+                ln.character = None
+            else:
+                ln.character = new_char
+                ln.role = new_char
+            changed += 1
+    return changed
+
+
 def export_review_csv(manifest: ClipManifest, csv_path: str | Path) -> Path:
     """Export clip candidates to a local CSV file for manual review without Google Sheets."""
     out = Path(csv_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "episode_id",
+        "campaign_id",
         "clip_id",
         "status",
         "score",
         "title",
         "reason",
+        "speaker_name",
+        "character",
+        "character_overrides",
         "has_cold_open",
         "visual_cue_count",
         "start",
@@ -233,15 +319,23 @@ def export_review_csv(manifest: ClipManifest, csv_path: str | Path) -> Path:
             lines = clip.ordered_lines()
             start = min((ln.start for ln in clip.lines), default=0.0)
             end = max((ln.end for ln in clip.lines), default=0.0)
-            preview = " / ".join(f"{ln.role}: {ln.text}" for ln in lines[:3])[:240]
+            speakers = list(dict.fromkeys(ln.speaker_name for ln in lines if ln.speaker_name))
+            characters = list(dict.fromkeys(ln.effective_character for ln in lines if ln.effective_character))
+            preview = " / ".join(
+                f"{ln.speaker_name} ({ln.effective_character}): {ln.text}" for ln in lines[:3]
+            )[:240]
             writer.writerow(
                 {
                     "episode_id": manifest.source.episode_id,
+                    "campaign_id": manifest.campaign_id or "",
                     "clip_id": clip.clip_id,
                     "status": clip.status,
                     "score": f"{clip.score:.2f}",
                     "title": clip.title,
                     "reason": clip.reason,
+                    "speaker_name": ", ".join(speakers),
+                    "character": ", ".join(characters),
+                    "character_overrides": "",
                     "has_cold_open": "yes" if clip.cold_open else "no",
                     "visual_cue_count": len(clip.visual_cues),
                     "start": f"{start:.2f}",
@@ -254,14 +348,15 @@ def export_review_csv(manifest: ClipManifest, csv_path: str | Path) -> Path:
 
 
 def apply_review_csv(manifest: ClipManifest, csv_path: str | Path) -> int:
-    """Apply status decisions (Go/approved/rejected) from a local review CSV back onto the manifest."""
+    """Apply status decisions (Go/approved/rejected) and optional character_overrides from a local CSV."""
     status_by_id: dict[str, ClipStatus] = {}
+    overrides_by_id: dict[str, str] = {}
     with Path(csv_path).open("r", encoding="utf-8", newline="") as fh:
         for row in csv.DictReader(fh):
             cid = (row.get("clip_id") or "").strip()
-            raw_status = (row.get("status") or "").strip().lower()
             if not cid:
                 continue
+            raw_status = (row.get("status") or "").strip().lower()
             if raw_status in {"go", "approved", "yes", "ok", "1"}:
                 status_by_id[cid] = "approved"
             elif raw_status in {"reject", "rejected", "no", "skip", "0"}:
@@ -270,10 +365,18 @@ def apply_review_csv(manifest: ClipManifest, csv_path: str | Path) -> int:
                 status_by_id[cid] = "exported"
             elif raw_status == "candidate":
                 status_by_id[cid] = "candidate"
+            if (row.get("character_overrides") or "").strip():
+                overrides_by_id[cid] = row["character_overrides"].strip()
 
     updated = 0
     for clip in manifest.clips:
+        clip_changed = False
         if clip.clip_id in status_by_id and clip.status != status_by_id[clip.clip_id]:
             clip.status = status_by_id[clip.clip_id]
+            clip_changed = True
+        if clip.clip_id in overrides_by_id:
+            if apply_character_overrides_to_clip(clip, overrides_by_id[clip.clip_id]) > 0:
+                clip_changed = True
+        if clip_changed:
             updated += 1
     return updated

@@ -1,15 +1,26 @@
-"""Configuration loader (YAML + environment variables)."""
+"""Configuration loader (YAML + environment variables) with campaign & podcast_mode support."""
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
 DEFAULT_LLM_BASE_URL = "https://ollama.com/v1"
 DEFAULT_LLM_MODEL = "glm-5.3-flash"
+
+PodcastMode = Literal["roleplay", "talk"]
+
+
+@dataclass
+class CampaignConfig:
+    campaign_id: str
+    name: str = ""
+    mode: PodcastMode | None = None  # optional per-campaign override: "roleplay" | "talk"
+    cast: dict[str, str] = field(default_factory=dict)  # real speaker_id -> character_name
+    extra_roles: list[str] = field(default_factory=lambda: ["Erzähler", "OOC"])
 
 
 @dataclass
@@ -81,8 +92,12 @@ class SheetsConfig:
 @dataclass
 class PodclipConfig:
     podcast_name: str = "Verprügelt mit Drachen"
+    podcast_mode: PodcastMode = "roleplay"  # "roleplay" (DnD/RPG) | "talk" (normal podcasts)
     rss_url: str = ""
     language: str = "de"
+    campaign_id: str = ""
+    campaigns: dict[str, CampaignConfig] = field(default_factory=dict)
+    cast_overrides: dict[str, str] = field(default_factory=dict)  # per-episode speaker_id -> character
     known_roles: list[str] = field(
         default_factory=lambda: ["Faruk", "Gumo", "Erzähler", "OOC"]
     )
@@ -96,6 +111,52 @@ class PodclipConfig:
     video_clip: VideoClipConfig = field(default_factory=VideoClipConfig)
     sheets: SheetsConfig = field(default_factory=SheetsConfig)
 
+    def resolve_campaign(
+        self,
+        campaign_id: str | None = None,
+        cast_overrides: dict[str, str] | None = None,
+    ) -> tuple[str | None, PodcastMode, dict[str, str], list[str]]:
+        """Resolve effective (campaign_id, podcast_mode, campaign_cast_map, known_roles)."""
+        eff_cid = (campaign_id if campaign_id is not None else self.campaign_id) or None
+        camp = self.campaigns.get(eff_cid) if eff_cid else None
+
+        eff_mode: PodcastMode = (camp.mode if camp and camp.mode else self.podcast_mode)
+        merged_cast: dict[str, str] = {}
+        if camp:
+            merged_cast.update(camp.cast)
+        if self.cast_overrides:
+            merged_cast.update(self.cast_overrides)
+        if cast_overrides:
+            merged_cast.update(cast_overrides)
+
+        roles: list[str] = []
+        if eff_mode == "roleplay":
+            for ch in merged_cast.values():
+                if ch and ch not in roles:
+                    roles.append(ch)
+            extra = camp.extra_roles if camp else self.known_roles
+            for r in extra:
+                if r and r not in roles:
+                    roles.append(r)
+            if not roles:
+                roles = list(self.known_roles)
+
+        return eff_cid, eff_mode, merged_cast, roles
+
+
+def parse_cast_overrides(items: list[str] | None) -> dict[str, str]:
+    """Parse repeatable CLI --cast-override speaker_id=Character pairs."""
+    out: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --cast-override {raw!r}. Expected format: speaker_id=Character")
+        k, v = raw.split("=", 1)
+        key, val = k.strip(), v.strip()
+        if not key or not val:
+            raise ValueError(f"Invalid --cast-override {raw!r}. Both speaker_id and Character must be non-empty.")
+        out[key] = val
+    return out
+
 
 def load_config(path: str | Path | None = None) -> PodclipConfig:
     """Load configuration from optional YAML file and override with environment variables."""
@@ -108,10 +169,28 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
     cfg = PodclipConfig()
     pod = raw.get("podcast") or {}
     cfg.podcast_name = pod.get("name", cfg.podcast_name)
+    raw_mode = (os.getenv("PODCLIP_PODCAST_MODE") or pod.get("mode") or cfg.podcast_mode).strip().lower()
+    cfg.podcast_mode = "talk" if raw_mode == "talk" else "roleplay"
     cfg.rss_url = pod.get("rss_url", cfg.rss_url)
     cfg.language = os.getenv("PODCLIP_LANGUAGE") or pod.get("language", cfg.language)
+    cfg.campaign_id = os.getenv("PODCLIP_CAMPAIGN_ID") or pod.get("campaign_id") or raw.get("campaign_id") or ""
     if pod.get("known_roles"):
         cfg.known_roles = list(pod["known_roles"])
+
+    raw_campaigns = raw.get("campaigns") or pod.get("campaigns") or {}
+    for cid, cdata in raw_campaigns.items():
+        cdata = cdata or {}
+        cmode_raw = cdata.get("mode")
+        cmode: PodcastMode | None = None
+        if cmode_raw:
+            cmode = "talk" if str(cmode_raw).strip().lower() == "talk" else "roleplay"
+        cfg.campaigns[str(cid)] = CampaignConfig(
+            campaign_id=str(cid),
+            name=str(cdata.get("name") or cid),
+            mode=cmode,
+            cast={str(k): str(v) for k, v in (cdata.get("cast") or {}).items()},
+            extra_roles=list(cdata.get("extra_roles") or ["Erzähler", "OOC"]),
+        )
 
     llm_raw = raw.get("llm") or {}
     cfg.llm = LLMConfig(

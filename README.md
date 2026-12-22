@@ -1,153 +1,275 @@
 # Podclip
 
-Eigenständiges Python-CLI & GitHub Action zur automatischen Podcast- und Video-Clip-Analyse, Cold-Open-Hook-Erkennung und Export für **StoryPipe v3** (v1) sowie **9:16 Video-Clips** (v2-Schnittstelle).
+**Turn 2-hour podcasts into viral short-form clips — automatically, on your own machine or GitHub Actions, for pennies.**
 
-Erste Ziel-Serie: *Verprügelt mit Drachen* (VMD, deutscher DnD-Podcast) — funktioniert über `podcast.mode: talk` genauso für normale Talk- & Video-Podcasts.
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Apple Silicon & CPU](https://img.shields.io/badge/whisper-MLX%20%7C%20faster--whisper-brightgreen.svg)](#5-minute-quickstart)
+[![BYO LLM](https://img.shields.io/badge/LLM-Ollama%20Cloud%20%7C%20Gemini%20%7C%20OpenAI--compat-orange.svg)](#bring-your-own-llm)
 
-## Architektur-Überblick
-
-```
-Input (RSS / MP3 / MP4 / YouTube)
-  └─> ingest.py (Temp-Download + ffmpeg Audio-Extraktion, automatisches Cleanup)
-        └─> prefilter.py (optional: Energie-/Lach-Peak-Erkennung)
-        └─> transcribe.py (mlx-whisper auf Apple Silicon | faster-whisper auf CPU/Actions | mock)
-        └─> voices.py (Stufe 1: Voice-DB für ECHTE SPRECHER ~2 KB/Sprecher + Kampagnen-Charakter-Bindings)
-        └─> llm.py (Stufe 2: Charakter-Tagging [nur roleplay] + Viral-Scoring + Cold-Open + visual_cues)
-              └─> clip_manifest.json (neutrales Zwischenformat: speaker_id + speaker_name + character)
-                    ├─> Optional: Google Sheet Sync ODER lokaler CSV/JSON-Review (inkl. character_overrides)
-                    └─> Pluggable Exporters:
-                          ├─> mode: storypipe (v1): Einzel-WAVs (PCM16 mono 48 kHz) + StoryPipe v3 episode.plan.json + ImportProvider Voice-Registry
-                          └─> mode: video_clip (v2-Interface): StoryPipe Word-Chunk-Captions + visual_cues + 9:16 Plan + metadata.json + Webhook (n8n/Metricool)
-```
-
-> **Wichtig:** Ganze Podcast-MP3s oder Video-Dateien werden **niemals** ins Repo committed (durch `.gitignore` blockiert). Audio wird immer nur temporär geladen, verarbeitet und wieder gelöscht.
+Podclip is an open-source Python CLI and GitHub Action that ingests podcast episodes (RSS, audio, video, or YouTube), finds the funniest and most shareable moments, builds **Cold-Open hooks**, generates **word-level captions** and **visual cues**, and hands you clean, structured assets ready for short-form publishing — without paying $50+/month for closed cloud SaaS tools.
 
 ---
 
-## Echter Sprecher vs. Gesprochener Charakter & Podcast-Modi
+## Why Podclip?
 
-Podclip trennt explizit zwischen:
-- **Real Speaker** (`speaker_id`, `speaker_name`): der echte Mensch in der Voice-DB (einmalig per Stimm-Embedding angelegt).
-- **Spoken Character** (`character`): die Figur, die dieser Mensch in der jeweiligen Kampagne, Folge oder einzelnen Zeile spricht.
+Most AI clipping platforms charge steep monthly subscriptions, lock your media in proprietary dashboards, struggle with multi-speaker banter, and break completely on recurring shows or scripted/roleplay casts.
 
-### Beispiel: Ein Sprecher, zwei Kampagnen + Episoden-Override
+Podclip takes a different approach:
 
-```bash
-# 1. Echten Sprecher einmalig in Voice-DB anlegen (mit Kampagnen-Binding für vmd-k1)
-podclip voice enroll --speaker-name "Max" --speaker-id max --campaign vmd-k1 --character Faruk --audio ./samples/max.wav
-
-# 2. Denselben echten Sprecher für Kampagne 2 an einen anderen Charakter binden (ohne neues Audio)
-podclip voice bind --speaker-id max --campaign vmd-k2 --character Borum
-podclip voice list
-
-# 3. Folge aus Kampagne 2 analysieren (Max -> Borum)
-podclip analyze --input ./vmd_k2_ep01.mp3 --campaign vmd-k2 --out ./manifests/k2_ep01.json
-
-# 4. Sonderfolge mit Charakterwechsel per --cast-override überschreiben
-podclip analyze --input ./vmd_special.mp3 --campaign vmd-k1 --cast-override max=GastMagier --out ./manifests/special.json
-```
-
-### Normale Talk-Podcasts (`--podcast-mode talk`)
-
-Für normale Talk- oder Interview-Podcasts (ohne Rollenspiel-Charaktere):
-
-```bash
-podclip analyze --input ./talk_ep12.mp4 --podcast-mode talk --out ./manifests/talk_ep12.json
-```
-
-Im `talk`-Modus gilt automatisch `character == speaker_name`, es wird kein RPG-/NPC-/OOC-Tagging durchgeführt und keine Zeile als OOC herausgefiltert.
+- **Own your pipeline:** Pure Python CLI with a clean, neutral intermediate format (`clip_manifest.json`). No bloated web UI, no vendor lock-in.
+- **Pennies per episode:** Runs transcription locally (`mlx-whisper` on Apple Silicon or `faster-whisper` on CPU) and pairs with ultra-cheap, swappable LLMs (defaults to `glm-5.3-flash` on Ollama Cloud, or switch to Gemini 2.5 Flash / OpenAI in one line).
+- **Zero-server automation:** Backfill 100+ old episodes locally on your Mac, then let **GitHub Actions** process every new RSS episode automatically via webhook (`repository_dispatch` from n8n, Make, or Zapier).
+- **Never bloats your Git repo:** Full audio/video files are downloaded temporarily, processed, and deleted automatically (and blocked by `.gitignore`).
 
 ---
 
-## Quickstart (Lokal auf Mac / Apple Silicon Backfill)
+## Key Features
 
-### 1. Installation
+- **Any Input Source:** RSS feeds (`<enclosure>` with automatic GUID deduplication), local audio (`.mp3`, `.wav`, `.m4a`), local video (`.mp4`, `.mov`, `.mkv`), or YouTube URLs via optional `yt-dlp`.
+- **Smart Energy Pre-Filtering:** Detects local audio energy and laughter bursts before calling an LLM, cutting token usage and focusing on high-engagement moments.
+- **Viral Scoring + Cold-Open Mode:** Scores candidate clips, writes titles and social copy, and automatically suggests a punchy **2–4 second Cold-Open hook** from elsewhere in the episode when a great moment starts slowly.
+- **Word-Level Captions & Visual Cues:** Generates tight word-chunked captions (`.srt` + `.json`) and structured `visual_cues` (`punch_zoom`, `callout_card`, `broll_query`) so downstream 9:16 video renderers can add zooms, callouts, and B-roll deterministically.
+- **Real Speaker vs. Character Awareness:** Works effortlessly for both **Talk / Interview Podcasts** (`--podcast-mode talk`) and **Roleplay / Fiction / Actual-Play Shows** (`--podcast-mode roleplay`), decoupling the human voice in your Voice-DB (~2 KB JSON embedding per speaker, no audio stored) from the character they play in a given season or episode.
+- **Human-in-the-Loop Review Without a Frontend:** Approve clips, tweak titles, or override speaker/character assignments in **Google Sheets** or a **local CSV**.
+- **Pluggable Exporters & Webhooks:** Export clean per-line PCM16 WAV dialogue stems, 9:16 video clip render plans + captions, and fire optional webhooks straight into **n8n**, **Metricool**, or your own publishing workflow.
+
+---
+
+## How It Works
+
+```text
+RSS Feed / MP3 / MP4 / YouTube
+  └─> Ingest & Audio Extraction (ffmpeg, temp download + auto-cleanup)
+        └─> Optional Local Pre-Filter (audio energy & laughter peaks)
+        └─> Word-Level Transcription (mlx-whisper on Mac | faster-whisper on CPU)
+        └─> Stage 1: Voice-DB Matching (~2 KB speaker embeddings, guest sample extraction)
+        └─> Stage 2: Swappable LLM (viral clip scoring, Cold-Open hooks, visual_cues, optional role tagging)
+              └─> clip_manifest.json (neutral, schema-clean intermediate format)
+                    ├─> Review & Approve: Google Sheets (optional) OR Local CSV
+                    └─> Pluggable Exporters + Optional Webhook (n8n / Metricool)
+                          ├─> 9:16 Video Clip Plan + Word-Chunk Captions (SRT/JSON) + visual_cues
+                          └─> Clean Per-Line WAV Audio Stems + Structured Production JSON
+```
+
+---
+
+## 5-Minute Quickstart
+
+### 1. Install
+
+Requires **Python 3.10+** and **`ffmpeg`** on your `PATH`.
 
 ```bash
+git clone https://github.com/iamthamanic/podclip.git
+cd podclip
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[mlx,dev]"
+
+# Apple Silicon Mac (fast local MLX transcription):
+pip install -e ".[mlx]"
+
+# Linux / CPU / GitHub Actions:
+pip install -e ".[whisper,sheets]"
+```
+
+### 2. Configure
+
+```bash
 cp .env.example .env
 cp config.example.yaml config.yaml
 ```
 
-Auf Linux/CPU (oder GitHub Actions) stattdessen `pip install -e ".[whisper,sheets]"`.
+Set your LLM credentials in `.env`:
 
-### 2. Einzelne Folge analysieren oder Backfill starten
-
-```bash
-# Einzelne Datei (Audio oder Video)
-podclip analyze --input ./folge_042.mp3 --campaign vmd-k1 --out ./manifests/ep042.clip_manifest.json
-
-# Lokaler Backfill aus RSS-Feed (mit optionalem lokalem Cache-Ordner)
-podclip backfill --rss https://example.com/vmd/feed.xml --campaign vmd-k1 --out-dir ./manifests --cache-dir ./cache --limit 10
+```env
+LLM_BASE_URL=https://ollama.com/v1
+LLM_API_KEY=your-api-key
+LLM_MODEL=glm-5.3-flash
 ```
 
-### 3. Review & Freigabe (Google Sheet optional oder lokal)
+> Want to use **Gemini 2.5 Flash**, **OpenAI**, or a **local Ollama** instance? Just swap `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` — no code changes required.
 
-- **Ohne Google Sheet (Standard):** `clip_manifest.json` direkt oder per CSV prüfen (`podclip sheet export-csv` / `podclip sheet import-csv`) — inkl. `speaker_name`, `character` und optionaler Spalte `character_overrides` (z. B. `max=Borum;clip_001_L002=NPC:Wirt`).
-- **Mit Google Sheet:** `GOOGLE_SHEET_ID` und `GOOGLE_SERVICE_ACCOUNT_JSON` setzen und:
-  ```bash
-  podclip sheet sync --manifest ./manifests/ep042.clip_manifest.json --direction push
-  podclip sheet sync --manifest ./manifests/ep042.clip_manifest.json --direction pull
-  ```
-
-### 4. Export für StoryPipe v3 (oder Video-Clip-Plan)
+### 3. Analyze an Episode (or Backfill an RSS Feed)
 
 ```bash
-# StoryPipe v3 Export (schneidet Einzel-WAVs + episode.plan.json + registry/voices/*.json)
-podclip export \
-  --manifest ./manifests/ep042.clip_manifest.json \
-  --media ./cache/ep042.mp3 \
-  --mode storypipe \
-  --out ./out/storypipe_ep042
+# Talk / interview podcast (speakers are themselves — no roleplay/OOC filtering)
+podclip analyze \
+  --input ./episode_012.mp4 \
+  --podcast-mode talk \
+  --out ./manifests/ep012.json
 
-# Video-Clip-Schnittstelle (v2: erzeugt Word-Chunk-Captions + visual_cues + 9:16 Plan + metadata.json)
+# Backfill your latest 10 episodes from an RSS feed (with optional local audio cache)
+podclip backfill \
+  --rss https://example.com/podcast/feed.xml \
+  --podcast-mode talk \
+  --out-dir ./manifests \
+  --cache-dir ./cache \
+  --limit 10
+```
+
+### 4. Review & Approve Clips (Local CSV or Google Sheets)
+
+**Option A — Zero-Setup Local CSV Review:**
+
+```bash
+# Export candidates to a spreadsheet-friendly CSV
+podclip sheet export-csv --manifest ./manifests/ep012.json --csv ./review/ep012.csv
+
+# Mark keepers as "Go" (or "approved") in your spreadsheet editor, then import back:
+podclip sheet import-csv --manifest ./manifests/ep012.json --csv ./review/ep012.csv
+```
+
+**Option B — Google Sheets Sync:**
+
+Set `GOOGLE_SHEET_ID` and `GOOGLE_SERVICE_ACCOUNT_JSON` in `.env`, then run:
+
+```bash
+podclip sheet sync --manifest ./manifests/ep012.json --direction push
+podclip sheet sync --manifest ./manifests/ep012.json --direction pull
+```
+
+### 5. Export Clips & Captions
+
+```bash
+# Export 9:16 video clip plan, word-chunk SRT/JSON captions, visual_cues, and metadata.json
 podclip export \
-  --manifest ./manifests/ep042.clip_manifest.json \
-  --media ./cache/ep042.mp4 \
+  --manifest ./manifests/ep012.json \
+  --media ./episode_012.mp4 \
   --mode video_clip \
-  --out ./out/video_ep042
+  --out ./out/ep012_clips
+```
+
+Need to trigger downstream publishing? Set `WEBHOOK_URL` in `.env` and Podclip will POST the exported clip metadata directly to **n8n**, **Metricool**, or any custom webhook.
+
+---
+
+## Talk Podcasts vs. Roleplay & Fiction Shows
+
+Podclip supports two modes out of the box:
+
+- **`--podcast-mode talk`:** Built for interviews, founder chats, comedy banter, and video podcasts. `character` automatically equals `speaker_name`, no lines are filtered out, and LLM calls focus 100% on viral clips, Cold-Open hooks, and `visual_cues`.
+- **`--podcast-mode roleplay`:** Built for actual-play RPGs, audio dramas, and fiction podcasts. Real human speakers are enrolled **once** in the Voice-DB and can play **different characters** across seasons or even switch roles mid-episode — while out-of-character (OOC) table talk can be cleanly filtered out.
+
+```bash
+# Enroll a real speaker once (stores a ~2 KB embedding JSON, never raw audio)
+podclip voice enroll \
+  --speaker-id alex \
+  --speaker-name "Alex" \
+  --campaign season-1 \
+  --character "Captain Vex" \
+  --audio ./samples/alex.wav
+
+# Bind the same real speaker to a new character for Season 2 (no new audio needed)
+podclip voice bind --speaker-id alex --campaign season-2 --character "Dr. Kael"
+
+# Override a character for a single special episode
+podclip analyze \
+  --input ./special_ep.mp3 \
+  --campaign season-1 \
+  --cast-override alex="Guest Villain" \
+  --out ./manifests/special.json
 ```
 
 ---
 
-## GitHub Action + n8n Trigger (`repository_dispatch`)
+## Automate New Episodes with GitHub Actions + n8n
 
-Sobald dein n8n-Server eine neue Folge im RSS-Feed erkennt, sendet er einen `POST` an:
+Podclip ships with a ready-to-use workflow at `.github/workflows/podclip.yml` that runs on `repository_dispatch` (`types: [new-episode]`) or manual `workflow_dispatch`.
 
-```
-POST https://api.github.com/repos/iamthamanic/podclip/dispatches
-Authorization: Bearer <GITHUB_PAT_WITH_REPO_SCOPE>
+When your n8n RSS trigger sees a new episode, send a `POST` request to GitHub:
+
+```http
+POST https://api.github.com/repos/<owner>/<repo>/dispatches
+Authorization: Bearer <GITHUB_PAT>
 Accept: application/vnd.github+json
 ```
-
-Payload-Beispiel für n8n:
 
 ```json
 {
   "event_type": "new-episode",
   "client_payload": {
-    "rss_url": "https://example.com/vmd/feed.xml",
-    "episode_url": "https://cdn.example.com/vmd/folge-105.mp3",
-    "episode_id": "vmd_105",
-    "title": "VMD Folge 105 - Der Drache im Keller"
+    "rss_url": "https://example.com/podcast/feed.xml",
+    "episode_url": "https://cdn.example.com/episodes/ep-105.mp3",
+    "episode_id": "ep_105",
+    "title": "Episode 105 - Why Bootstrapping Beats Fundraising"
   }
 }
 ```
 
-### Benötigte GitHub Repository Secrets
+### Repository Secrets
 
-- `LLM_API_KEY` (erforderlich)
-- `LLM_BASE_URL` (optional, Default: `https://ollama.com/v1`)
-- `LLM_MODEL` (optional, Default: `glm-5.3-flash`)
-- `GOOGLE_SHEET_ID` & `GOOGLE_SERVICE_ACCOUNT_JSON` (optional)
-- `WEBHOOK_URL` (optional, für n8n / Metricool)
+| Secret | Required | Purpose |
+| --- | --- | --- |
+| `LLM_API_KEY` | Yes | API key for your LLM provider |
+| `LLM_BASE_URL` | No | OpenAI-compatible base URL (default: `https://ollama.com/v1`) |
+| `LLM_MODEL` | No | Model name (default: `glm-5.3-flash`) |
+| `GOOGLE_SHEET_ID` | No | Target Google Sheet ID for clip review |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | No | Service account credentials for Google Sheets |
+| `WEBHOOK_URL` | No | n8n / Metricool webhook for exported clips |
 
 ---
 
-## Entwicklung & Tests
+## The Neutral `clip_manifest.json` Format
+
+Everything in Podclip flows through `clip_manifest.json`, making it easy to inspect, version, or connect to your own video/audio renderers:
+
+```json
+{
+  "schema_version": "1.0",
+  "campaign_id": "season-1",
+  "clips": [
+    {
+      "clip_id": "clip_001",
+      "status": "approved",
+      "score": 9.4,
+      "title": "The 10-Second Negotiation Mistake",
+      "cold_open": { "start": 1842.1, "end": 1845.3 },
+      "lines": [
+        {
+          "line_id": "clip_001_L001",
+          "speaker_id": "alex",
+          "speaker_name": "Alex",
+          "character": "Alex",
+          "text": "Never give the first number.",
+          "start": 412.0,
+          "end": 414.2,
+          "words": [
+            { "word": "Never", "start": 412.0, "end": 412.4 }
+          ]
+        }
+      ],
+      "visual_cues": [
+        { "start": 412.0, "end": 414.2, "type": "punch_zoom", "intensity": 0.12 },
+        { "start": 413.0, "end": 414.2, "type": "callout_card", "text": "Rule #1" }
+      ]
+    }
+  ]
+}
+```
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `podclip analyze` | Analyze a single audio/video file, URL, or RSS episode into `clip_manifest.json` |
+| `podclip backfill` | Batch-process an RSS feed locally with GUID deduplication and optional audio cache |
+| `podclip voice enroll` | Enroll a real speaker into the lightweight Voice-DB (~2 KB JSON embedding) |
+| `podclip voice bind` | Map an enrolled speaker to a character for a specific campaign or season |
+| `podclip voice list` | List all enrolled speakers and their campaign bindings |
+| `podclip sheet export-csv` | Export clip candidates to a local review CSV |
+| `podclip sheet import-csv` | Import `Go`/`approved` decisions and character overrides from a local CSV |
+| `podclip sheet sync` | Push candidates or pull approvals from Google Sheets |
+| `podclip export` | Run a pluggable exporter (`video_clip` or audio stem/plan export) + optional webhook |
+
+---
+
+## Development & Tests
 
 ```bash
-pytest
+pip install -e ".[dev]"
+pytest -v
 ```
+
+Pull requests for new exporters (e.g. FFmpeg/Remotion 9:16 renderers, DaVinci Resolve timelines, or additional transcription backends) are welcome.

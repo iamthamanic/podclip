@@ -98,19 +98,27 @@ def detect_energy_windows(
             break
         pos += step_n
 
-    # Merge overlapping windows, keeping the highest score
+    # Merge overlapping windows, keeping the highest score and exact non-overlapping burst_count
     if not raw_windows:
         return []
     merged: list[EnergyWindow] = [raw_windows[0]]
     for w in raw_windows[1:]:
         prev = merged[-1]
         if w.start <= prev.end:
+            new_end = max(prev.end, w.end)
+            seg_merged = samples[int(prev.start * sr) : int(new_end * sr)]
+            n_frames = len(seg_merged) // frame_n
+            merged_bursts = 0
+            if n_frames > 0:
+                frames = seg_merged[: n_frames * frame_n].reshape(n_frames, frame_n)
+                frame_rms = np.sqrt(np.mean(frames**2, axis=1))
+                merged_bursts = int(np.sum(frame_rms > (1.6 * global_rms)))
             merged[-1] = EnergyWindow(
                 start=prev.start,
-                end=max(prev.end, w.end),
+                end=new_end,
                 rms_db=max(prev.rms_db, w.rms_db),
                 peak_ratio=max(prev.peak_ratio, w.peak_ratio),
-                burst_count=prev.burst_count + w.burst_count,
+                burst_count=merged_bursts,
                 score=max(prev.score, w.score),
             )
         else:

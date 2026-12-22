@@ -28,10 +28,11 @@ class LLMConfig:
     base_url: str = DEFAULT_LLM_BASE_URL
     api_key: str = ""
     model: str = DEFAULT_LLM_MODEL
-    chunk_max_chars: int = 18000
+    chunk_max_chars: int = 9000
     chunk_overlap_segments: int = 6
     temperature: float = 0.2
     timeout_seconds: float = 180.0
+    reasoning_effort: str | None = "low"
 
 
 @dataclass
@@ -197,10 +198,15 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
         base_url=os.getenv("LLM_BASE_URL") or llm_raw.get("base_url") or DEFAULT_LLM_BASE_URL,
         api_key=os.getenv("LLM_API_KEY") or llm_raw.get("api_key") or "",
         model=os.getenv("LLM_MODEL") or llm_raw.get("model") or DEFAULT_LLM_MODEL,
-        chunk_max_chars=int(llm_raw.get("chunk_max_chars", 18000)),
+        chunk_max_chars=int(llm_raw.get("chunk_max_chars", 9000)),
         chunk_overlap_segments=int(llm_raw.get("chunk_overlap_segments", 6)),
         temperature=float(llm_raw.get("temperature", 0.2)),
         timeout_seconds=float(llm_raw.get("timeout_seconds", 180.0)),
+        reasoning_effort=(
+            None
+            if (os.getenv("LLM_REASONING_EFFORT", str(llm_raw.get("reasoning_effort", "low"))).strip().lower() in {"", "none", "off"})
+            else os.getenv("LLM_REASONING_EFFORT", str(llm_raw.get("reasoning_effort", "low"))).strip()
+        ),
     )
 
     tr_raw = raw.get("transcribe") or {}

@@ -106,7 +106,13 @@ class StoryPipeExporter(Exporter):
         result = ExportResult(mode=self.name, out_dir=out_root)
 
         for clip in selected:
-            clip_info = self._export_single_clip(manifest, clip, src_media, out_root, config)
+            try:
+                clip_info = self._export_single_clip(manifest, clip, src_media, out_root, config)
+            except ValueError as exc:
+                # In multi-clip batch exports, skip all-OOC clips instead of aborting the entire batch.
+                if len(selected) > 1 and "no exportable lines" in str(exc):
+                    continue
+                raise
             result.exported_clips.append(clip_info)
             result.artifacts.extend(clip_info["artifacts"])
 

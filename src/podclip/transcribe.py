@@ -8,11 +8,34 @@ Backends:
 from __future__ import annotations
 
 import platform
+import wave
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 from .manifest import WordTiming
+
+
+def _load_pcm16_16k_mono(wav_path: Path) -> np.ndarray | None:
+    """Fast-path loader for canonical 16 kHz mono PCM16 WAV -> float32 ndarray in [-1, 1].
+
+    Bypasses PyAV decoding in faster-whisper (which breaks on PyAV >= 19 due to removed
+    metadata_errors kwarg) when the input is already a canonical 16 kHz PCM16 WAV.
+    """
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            if wf.getframerate() != 16000 or wf.getsampwidth() != 2:
+                return None
+            n_channels = wf.getnchannels()
+            raw = wf.readframes(wf.getnframes())
+    except (wave.Error, OSError):
+        return None
+    audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if n_channels > 1:
+        audio = audio.reshape(-1, n_channels).mean(axis=1).astype(np.float32)
+    return audio
 
 
 @dataclass
@@ -90,8 +113,9 @@ class FasterWhisperBackend(TranscriptionBackend):
             ) from exc
 
         model = WhisperModel(self.model_name, device="auto", compute_type=self.compute_type)
+        audio_input = _load_pcm16_16k_mono(Path(wav_path))
         raw_segments, _info = model.transcribe(
-            str(wav_path),
+            audio_input if audio_input is not None else str(wav_path),
             language=language,
             word_timestamps=True,
             vad_filter=True,

@@ -144,7 +144,7 @@ class LLMClient:
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.model,
             "temperature": self.config.temperature,
             "response_format": {"type": "json_object"},
@@ -153,8 +153,13 @@ class LLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if self.config.reasoning_effort:
+            payload["reasoning_effort"] = self.config.reasoning_effort
         with httpx.Client(timeout=self.config.timeout_seconds) as client:
             resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code == 400 and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort", None)
+                resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
         return data["choices"][0]["message"]["content"]

@@ -207,6 +207,7 @@ class LLMClient:
             max_chars=self.config.chunk_max_chars,
             overlap_segments=self.config.chunk_overlap_segments,
         )
+
         for ch in chunks:
             lines_text = "\n".join(
                 f"{s.segment_id} [{s.start:.2f}-{s.end:.2f}] ({self._format_speaker_label(s.speaker_id, speaker_hints)}): {s.text}"
@@ -285,6 +286,24 @@ class LLMClient:
             {"start": w.start, "end": w.end, "score": w.score}
             for w in (energy_windows or [])[:15]
         ]
+
+
+        def _expand_continuous_span(selected_ids: list[str]) -> list[TranscriptSegment]:
+            """Return all transcript segments spanning [min_start, max_end] of selected_ids chronologically."""
+            chosen = [seg_by_id[sid] for sid in selected_ids if sid in seg_by_id]
+            if not chosen:
+                return []
+            span_start = min(s.start for s in chosen)
+            span_end = max(s.end for s in chosen)
+            selected_set = set(selected_ids)
+            expanded = [
+                s
+                for s in segments
+                if s.segment_id in selected_set
+                or (s.end > span_start + 0.05 and s.start < span_end - 0.05)
+            ]
+            expanded.sort(key=lambda s: (s.start, s.end))
+            return expanded
 
         def _build_line(line_id: str, seg: TranscriptSegment, is_cold_open: bool) -> ClipLine:
             s_meta = info_map.get(seg.speaker_id) or {}
@@ -385,9 +404,10 @@ class LLMClient:
                 clip_idx = len(all_candidates) + 1
                 clip_id = f"clip_{clip_idx:03d}"
 
+                main_segs = _expand_continuous_span(seg_ids)
                 main_lines = [
-                    _build_line(f"{clip_id}_L{li:03d}", seg_by_id[sid], is_cold_open=False)
-                    for li, sid in enumerate(seg_ids, start=1)
+                    _build_line(f"{clip_id}_L{li:03d}", seg, is_cold_open=False)
+                    for li, seg in enumerate(main_segs, start=1)
                 ]
 
                 cold_open_obj: ColdOpen | None = None
@@ -396,9 +416,10 @@ class LLMClient:
                 if isinstance(co_raw, dict) and co_raw.get("segment_ids"):
                     co_ids = [str(sid) for sid in co_raw["segment_ids"] if str(sid) in seg_by_id]
                     if co_ids:
+                        co_segs = _expand_continuous_span(co_ids)
                         co_lines = [
-                            _build_line(f"{clip_id}_CO{ci:02d}", seg_by_id[sid], is_cold_open=True)
-                            for ci, sid in enumerate(co_ids, start=1)
+                            _build_line(f"{clip_id}_CO{ci:02d}", seg, is_cold_open=True)
+                            for ci, seg in enumerate(co_segs, start=1)
                         ]
                         co_start = min(ln.start for ln in co_lines)
                         co_end = max(ln.end for ln in co_lines)

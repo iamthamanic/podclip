@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .manifest import ClipLine, WordTiming
@@ -34,6 +34,7 @@ class CaptionChunk:
     emphasis: str = "normal"  # "normal" | "punch"
     speaker: str = ""
     line_id: str = ""
+    words: list[dict[str, Any]] = field(default_factory=list)
 
 
 def tokens(text: str) -> list[str]:
@@ -184,6 +185,14 @@ def build_caption_chunks(
                     emphasis="punch" if is_punch else "normal",
                     speaker=ln.effective_character,
                     line_id=ln.line_id,
+                    words=[
+                        {
+                            "text": w["text"],
+                            "start": round(float(w["start"]), 3),
+                            "end": round(float(w["end"]), 3),
+                        }
+                        for w in grp
+                    ],
                 )
             )
         cursor += line_dur

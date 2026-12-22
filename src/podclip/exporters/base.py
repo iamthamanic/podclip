@@ -31,6 +31,7 @@ class Exporter(ABC):
         config: PodclipConfig,
         clip_ids: list[str] | None = None,
         only_approved: bool = False,
+        max_clips: int = 0,
         **kwargs: Any,
     ) -> ExportResult:
         """Export selected clips from a ClipManifest into out_dir."""

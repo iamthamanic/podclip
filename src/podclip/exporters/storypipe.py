@@ -92,6 +92,7 @@ class StoryPipeExporter(Exporter):
         config: PodclipConfig,
         clip_ids: list[str] | None = None,
         only_approved: bool = False,
+        max_clips: int = 0,
         **kwargs: Any,
     ) -> ExportResult:
         if media_path is None or not Path(media_path).is_file():
@@ -102,7 +103,7 @@ class StoryPipeExporter(Exporter):
         out_root = Path(out_dir)
         out_root.mkdir(parents=True, exist_ok=True)
 
-        selected = self._select_clips(manifest, clip_ids=clip_ids, only_approved=only_approved)
+        selected = self._select_clips(manifest, clip_ids=clip_ids, only_approved=only_approved, max_clips=max_clips)
         result = ExportResult(mode=self.name, out_dir=out_root)
 
         for clip in selected:
@@ -124,13 +125,16 @@ class StoryPipeExporter(Exporter):
         *,
         clip_ids: list[str] | None,
         only_approved: bool,
+        max_clips: int = 0,
     ) -> list[ClipCandidate]:
-        clips = manifest.clips
+        clips = list(manifest.clips)
         if clip_ids:
             wanted = set(clip_ids)
             clips = [c for c in clips if c.clip_id in wanted]
         elif only_approved:
             clips = [c for c in clips if c.status == "approved"]
+        if max_clips and max_clips > 0:
+            clips = sorted(clips, key=lambda c: c.score, reverse=True)[:max_clips]
         return clips
 
     def _export_single_clip(

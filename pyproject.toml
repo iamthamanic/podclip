@@ -21,6 +21,7 @@ whisper = ["faster-whisper>=1.0.3"]
 mlx = ["mlx-whisper>=0.4.0"]
 sheets = ["gspread>=6.1.0", "google-auth>=2.30.0"]
 yt = ["yt-dlp>=2024.8.6"]
+video = ["opencv-python-headless>=4.9.0", "mediapipe>=0.10.14"]
 dev = [
   "pytest>=8.2.0",
   "jsonschema>=4.22.0",

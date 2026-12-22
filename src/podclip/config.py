@@ -77,9 +77,21 @@ class VideoClipConfig:
     aspect_ratio: str = "9:16"
     width: int = 1080
     height: int = 1920
-    chunk_words: tuple[int, int] = (2, 5)
+    chunk_words: tuple[int, int] = (2, 3)
     max_lines: int = 2
-    max_chars_per_line: int = 28
+    max_chars_per_line: int = 20
+    active_speaker: bool = True
+    min_hold_seconds: float = 1.8
+    switch_hysteresis: float = 1.25
+    word_highlight: bool = True
+    subtitle_y_ratio: float = 0.643
+    show_speaker_badge: bool = False
+    show_hook_caption: bool = True
+    hook_duration_seconds: float = 3.6
+    safe_zone_left: int = 90
+    safe_zone_top: int = 280
+    safe_zone_right: int = 890
+    safe_zone_bottom: int = 1248
 
 
 @dataclass
@@ -242,14 +254,26 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
 
     vc_raw = raw.get("video_clip") or {}
     if vc_raw:
-        cw = vc_raw.get("chunk_words", [2, 5])
+        cw = vc_raw.get("chunk_words", [2, 3])
         cfg.video_clip = VideoClipConfig(
             aspect_ratio=vc_raw.get("aspect_ratio", "9:16"),
             width=int(vc_raw.get("width", 1080)),
             height=int(vc_raw.get("height", 1920)),
             chunk_words=(int(cw[0]), int(cw[1])),
             max_lines=int(vc_raw.get("max_lines", 2)),
-            max_chars_per_line=int(vc_raw.get("max_chars_per_line", 28)),
+            max_chars_per_line=int(vc_raw.get("max_chars_per_line", 20)),
+            active_speaker=bool(vc_raw.get("active_speaker", True)),
+            min_hold_seconds=float(vc_raw.get("min_hold_seconds", 1.8)),
+            switch_hysteresis=float(vc_raw.get("switch_hysteresis", 1.25)),
+            word_highlight=bool(vc_raw.get("word_highlight", True)),
+            subtitle_y_ratio=float(vc_raw.get("subtitle_y_ratio", 0.643)),
+            show_speaker_badge=bool(vc_raw.get("show_speaker_badge", False)),
+            show_hook_caption=bool(vc_raw.get("show_hook_caption", True)),
+            hook_duration_seconds=float(vc_raw.get("hook_duration_seconds", 3.6)),
+            safe_zone_left=int(vc_raw.get("safe_zone_left", 90)),
+            safe_zone_top=int(vc_raw.get("safe_zone_top", 280)),
+            safe_zone_right=int(vc_raw.get("safe_zone_right", 890)),
+            safe_zone_bottom=int(vc_raw.get("safe_zone_bottom", 1248)),
         )
 
     sh_raw = raw.get("sheets") or {}

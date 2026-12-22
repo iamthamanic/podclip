@@ -140,7 +140,9 @@ def _cmd_export(args: argparse.Namespace) -> int:
         config=cfg,
         clip_ids=clip_ids,
         only_approved=args.only_approved,
+        max_clips=args.max_clips,
         render=args.render,
+        active_speaker=False if getattr(args, "no_active_speaker", False) else None,
     )
     print(f"Exported {len(result.exported_clips)} clip(s) via mode={result.mode} -> {result.out_dir}")
 
@@ -300,7 +302,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--out", required=True, help="Output directory")
     p_ex.add_argument("--clip-ids", default=None, help="Comma-separated clip_ids to export")
     p_ex.add_argument("--only-approved", action="store_true", help="Only export clips with status='approved'")
-    p_ex.add_argument("--render", action="store_true", help="(video_clip v2) Render MP4 video")
+    p_ex.add_argument("--max-clips", type=int, default=0, help="Export at most Top-N highest-scoring clips (0 = all)")
+    p_ex.add_argument("--render", action="store_true", help="Render 9:16 MP4 with burned-in captions (video_clip mode)")
+    p_ex.add_argument(
+        "--no-active-speaker",
+        action="store_true",
+        help="Disable active-speaker 9:16 cropping and use static center crop",
+    )
     p_ex.add_argument("--webhook-url", default=None, help="Optional n8n/Metricool webhook URL")
     p_ex.set_defaults(func=_cmd_export)
 

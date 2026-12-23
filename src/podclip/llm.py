@@ -14,18 +14,38 @@ from typing import Any, Callable
 
 import httpx
 
-from .config import LLMConfig
+from .config import DEFAULT_STORYPIPE_PERFORMANCES, LLMConfig
+from .ingest import slugify_id
 from .manifest import (
     ClipCandidate,
     ClipLine,
     ClipSegment,
     ColdOpen,
+    LinePerformance,
+    SceneCharacter,
+    SceneContext,
+    SceneProp,
+    VisualBeat,
     VisualCue,
 )
 from .prefilter import EnergyWindow
 from .transcribe import TranscriptSegment
 
 VALID_VISUAL_CUE_TYPES = {"punch_zoom", "callout_card", "broll_query"}
+STORYPIPE_ACTION_KINDS = {
+    "camera",
+    "effect",
+    "expression",
+    "gesture",
+    "look",
+    "movement",
+    "other",
+    "pose",
+    "prop",
+    "sound",
+    "static",
+}
+STORYPIPE_DELIVERY_STYLES = {"normal", "soft", "whisper", "loud", "shout"}
 
 
 @dataclass
@@ -116,6 +136,197 @@ def parse_visual_cues(raw_cues: Any) -> list[VisualCue]:
             )
         )
     return out
+
+
+
+
+def build_fallback_scene_context(
+    clip: ClipCandidate,
+    *,
+    default_background: str = "tavern_main",
+    source_window: list[float] | None = None,
+) -> SceneContext:
+    """Create a deterministic minimal SceneContext when LLM extraction is disabled or unavailable."""
+    chars: list[SceneCharacter] = []
+    seen: set[str] = set()
+    line_perfs: dict[str, LinePerformance] = {}
+    for ln in clip.ordered_lines():
+        ch = ln.effective_character
+        if ch and ch.upper() != "OOC" and ch not in seen:
+            seen.add(ch)
+            chars.append(SceneCharacter(name=ch, role="gm" if ch.lower() in {"erzähler", "gm", "dm", "narrator"} else "player_character"))
+        line_perfs[ln.line_id] = LinePerformance(performance=ln.performance or "neutral")
+    return SceneContext(
+        background_id=slugify_id(default_background or "scene_main"),
+        background_view="establishing",
+        background_exists_in_library=False,
+        background_prompt="",
+        summary=clip.reason or clip.title,
+        direction=clip.reason or clip.title,
+        mood="",
+        characters_in_scene=chars,
+        props_needed=[],
+        visual_beats=[],
+        line_performances=line_perfs,
+        gm_context_excerpt="",
+        source_window=source_window,
+    )
+
+
+def parse_scene_context_response(
+    parsed: dict[str, Any],
+    clip: ClipCandidate,
+    *,
+    known_backgrounds: list[str] | None = None,
+    known_props: list[str] | None = None,
+    allowed_performances: list[str] | None = None,
+    default_background: str = "tavern_main",
+    source_window: list[float] | None = None,
+) -> SceneContext:
+    """Validate and normalize an LLM JSON payload into a clean SceneContext."""
+    known_bg_set = {slugify_id(b.lower()) for b in (known_backgrounds or []) if b}
+    known_prop_set = {slugify_id(p.lower()) for p in (known_props or []) if p}
+    perf_list = list(allowed_performances or DEFAULT_STORYPIPE_PERFORMANCES)
+    perf_set = {p.strip().lower() for p in perf_list if p}
+    if "neutral" not in perf_set:
+        perf_set.add("neutral")
+
+    raw_bg_id = str(parsed.get("background_id") or parsed.get("location_slug") or default_background).strip()
+    bg_id = slugify_id((raw_bg_id or default_background).lower())
+    bg_view = str(parsed.get("background_view") or "establishing").strip() or "establishing"
+    bg_exists = bg_id in known_bg_set if known_bg_set else bool(parsed.get("background_exists_in_library", False))
+
+    characters: list[SceneCharacter] = []
+    seen_chars: set[str] = set()
+    for ch in parsed.get("characters_in_scene") or []:
+        if not isinstance(ch, dict):
+            continue
+        name = str(ch.get("name") or "").strip()
+        if not name or name.lower() in seen_chars:
+            continue
+        seen_chars.add(name.lower())
+        characters.append(
+            SceneCharacter(
+                name=name,
+                role=str(ch.get("role") or "").strip(),
+                rig_hint=slugify_id(str(ch.get("rig_hint")).strip()) if ch.get("rig_hint") else "",
+                species=str(ch.get("species") or "human").strip() or "human",
+                state=str(ch.get("state") or "").strip(),
+                costume_override=str(ch.get("costume_override") or "").strip(),
+                staging=str(ch.get("staging") or "").strip(),
+            )
+        )
+
+    props: list[SceneProp] = []
+    seen_props: set[str] = set()
+    for pr in parsed.get("props_needed") or []:
+        if isinstance(pr, str):
+            pid = slugify_id(pr.lower())
+            if pid and pid not in seen_props:
+                seen_props.add(pid)
+                props.append(SceneProp(id=pid, name=pr.strip(), exists_in_library=pid in known_prop_set))
+            continue
+        if not isinstance(pr, dict):
+            continue
+        raw_pid = str(pr.get("id") or pr.get("name") or "").strip()
+        if not raw_pid:
+            continue
+        pid = slugify_id(raw_pid.lower())
+        if pid in seen_props:
+            continue
+        seen_props.add(pid)
+        attach_raw = str(pr.get("attach") or "scene").strip().lower()
+        attach = attach_raw if attach_raw in {"held", "scene", "screen"} else "scene"
+        props.append(
+            SceneProp(
+                id=pid,
+                name=str(pr.get("name") or raw_pid).strip(),
+                description=str(pr.get("description") or "").strip(),
+                holder=str(pr.get("holder") or "").strip(),
+                attach=attach,
+                exists_in_library=pid in known_prop_set,
+            )
+        )
+
+    beats: list[VisualBeat] = []
+    for idx, vb in enumerate(parsed.get("visual_beats") or [], start=1):
+        if isinstance(vb, str):
+            text = vb.strip()
+            if text:
+                beats.append(VisualBeat(id=f"B01.a{idx}", description=text, kind="other"))
+            continue
+        if not isinstance(vb, dict):
+            continue
+        desc = str(vb.get("description") or vb.get("text") or "").strip()
+        if not desc:
+            continue
+        raw_kind = str(vb.get("kind") or "other").strip().lower()
+        kind = raw_kind if raw_kind in STORYPIPE_ACTION_KINDS else "other"
+        raw_bid = str(vb.get("id") or f"B01.a{idx}").strip()
+        bid = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_bid).strip("_.-") or f"B01.a{idx}"
+        beats.append(
+            VisualBeat(
+                id=bid,
+                description=desc,
+                kind=kind,
+                line_id=str(vb.get("line_id") or "").strip(),
+                actors=[str(a).strip() for a in (vb.get("actors") or []) if str(a).strip()],
+            )
+        )
+
+    valid_line_ids = {ln.line_id for ln in clip.ordered_lines()}
+    line_perfs: dict[str, LinePerformance] = {}
+    raw_perfs = parsed.get("line_performances") or {}
+    if isinstance(raw_perfs, dict):
+        for lid, lpd in raw_perfs.items():
+            lid_s = str(lid).strip()
+            if valid_line_ids and lid_s not in valid_line_ids:
+                continue
+            if isinstance(lpd, str):
+                p_clean = lpd.strip().lower()
+                line_perfs[lid_s] = LinePerformance(
+                    performance=p_clean if p_clean in perf_set else "neutral",
+                )
+            elif isinstance(lpd, dict):
+                p_raw = str(lpd.get("performance") or "neutral").strip().lower()
+                p_clean = p_raw if p_raw in perf_set else "neutral"
+                d_raw = str(lpd.get("delivery_style") or "normal").strip().lower()
+                d_clean = d_raw if d_raw in STORYPIPE_DELIVERY_STYLES else "normal"
+                try:
+                    intensity = max(0.0, min(1.0, float(lpd.get("delivery_intensity", 0.7))))
+                except (TypeError, ValueError):
+                    intensity = 0.7
+                line_perfs[lid_s] = LinePerformance(
+                    performance=p_clean,
+                    delivery_style=d_clean,
+                    delivery_intensity=round(intensity, 2),
+                    note=str(lpd.get("note") or "").strip(),
+                )
+
+    for ln in clip.ordered_lines():
+        if ln.line_id not in line_perfs:
+            existing = (ln.performance or "neutral").strip().lower()
+            line_perfs[ln.line_id] = LinePerformance(
+                performance=existing if existing in perf_set else "neutral",
+            )
+
+    sc = SceneContext(
+        background_id=bg_id,
+        background_view=bg_view,
+        background_exists_in_library=bg_exists,
+        background_prompt=str(parsed.get("background_prompt") or "").strip(),
+        summary=str(parsed.get("summary") or clip.reason or clip.title).strip(),
+        direction=str(parsed.get("direction") or parsed.get("summary") or clip.reason or clip.title).strip(),
+        mood=str(parsed.get("mood") or "").strip(),
+        characters_in_scene=characters,
+        props_needed=props,
+        visual_beats=beats,
+        line_performances=line_perfs,
+        gm_context_excerpt=str(parsed.get("gm_context_excerpt") or "").strip(),
+        source_window=source_window,
+    )
+    sc.apply_to_clip_lines(clip)
+    return sc
 
 
 class LLMClient:
@@ -457,3 +668,169 @@ class LLMClient:
 
         all_candidates.sort(key=lambda c: c.score, reverse=True)
         return all_candidates
+
+
+    def extract_scene_context(
+        self,
+        clip: ClipCandidate,
+        full_segments: list[TranscriptSegment],
+        *,
+        roles: dict[str, str] | None = None,
+        speaker_info: dict[str, dict[str, str]] | None = None,
+        known_backgrounds: list[str] | None = None,
+        known_props: list[str] | None = None,
+        allowed_performances: list[str] | None = None,
+        lookback_seconds: float = 300.0,
+        lookahead_seconds: float = 30.0,
+        episode_title: str = "",
+        default_background: str = "tavern_main",
+    ) -> SceneContext:
+        """Extract rich visual scene context (setting, staging, props, character states, performances)
+        from the surrounding episode transcript—especially GM/narrator environmental descriptions."""
+        all_clip_lines = clip.ordered_lines()
+        if not all_clip_lines:
+            return build_fallback_scene_context(clip, default_background=default_background)
+
+        main_lines = clip.lines or all_clip_lines
+        clip_start = min(ln.start for ln in main_lines)
+        clip_end = max(ln.end for ln in main_lines)
+        win_start = max(0.0, clip_start - max(0.0, float(lookback_seconds)))
+        win_end = clip_end + max(0.0, float(lookahead_seconds))
+        source_window = [round(win_start, 2), round(win_end, 2)]
+
+        roles_map = roles or {}
+        info_map = speaker_info or {}
+
+        pre_segs = [s for s in full_segments if s.end >= win_start and s.start < clip_start]
+        post_segs = [s for s in full_segments if s.start > clip_end and s.start <= win_end]
+
+        # Cap pre-context cleanly so prompt stays focused and well under token limits
+        def _fmt_seg(s: TranscriptSegment) -> str:
+            spk = (info_map.get(s.speaker_id) or {}).get("speaker_name", s.speaker_id)
+            role = roles_map.get(s.segment_id) or (info_map.get(s.speaker_id) or {}).get("character", "")
+            label = f"{spk} ({role})" if role and role != spk else spk
+            return f"[{s.start:.1f}-{s.end:.1f}] {label}: {s.text.strip()}"
+
+        pre_lines_txt: list[str] = []
+        pre_chars = 0
+        for seg in reversed(pre_segs):
+            line_txt = _fmt_seg(seg)
+            if pre_chars + len(line_txt) > 12000 and pre_lines_txt:
+                break
+            pre_lines_txt.append(line_txt)
+            pre_chars += len(line_txt) + 1
+        pre_lines_txt.reverse()
+
+        post_lines_txt = [_fmt_seg(seg) for seg in post_segs[:20]]
+        clip_lines_txt = [
+            f"{ln.line_id} [{ln.start:.1f}-{ln.end:.1f}] "
+            f"{ln.speaker_name} (role={ln.role}, char={ln.effective_character}"
+            f"{', COLD_OPEN' if ln.is_cold_open else ''}): {ln.text.strip()}"
+            for ln in all_clip_lines
+        ]
+
+        perf_vocab = list(allowed_performances or DEFAULT_STORYPIPE_PERFORMANCES)
+        bg_hint = (
+            f"Bekannte StoryPipe-Hintergründe (nur wiederverwenden, wenn der Ort wirklich passt): "
+            f"{json.dumps(known_backgrounds, ensure_ascii=False)}"
+            if known_backgrounds
+            else "Kein fester Hintergrund-Katalog vorgegeben — erfinde einen klaren, deskriptiven snake_case-Slug (z.B. snowy_forest_clearing, icy_cave_battle, tavern_cellar)."
+        )
+        prop_hint = (
+            f"Bekannte StoryPipe-Props: {json.dumps(known_props, ensure_ascii=False)}"
+            if known_props
+            else "Erfinde für jedes visuell wichtige Objekt/Prop einen klaren snake_case-Slug (z.B. lipstick, wooden_club, tattered_cloak)."
+        )
+
+        system_prompt = (
+            "Du bist ein erfahrener Storyboard- & Animation-Director für animierte Tabletop-/Podcast-Shorts (StoryPipe v3). "
+            "Deine Aufgabe ist es, aus dem umliegenden Episoden-Transkript (insbesondere den Beschreibungen des Game Masters / Erzählers "
+            "VOR und WÄHREND der Szene) einen vollständigen, produktionsreifen Szenen-Kontext zu extrahieren, "
+            "damit ein Animations-Tool die Szene ohne Raten bauen kann.\n"
+            "Wichtige Regeln:\n"
+            "1. Leite Ort, Wetter, Beleuchtung, Gegner/NPCs, körperlichen Zustand der Figuren (z.B. nackt, verletzt, frierend, gefesselt) "
+            "und Props KONKRET aus dem Transkript ab — nutze niemals generische Platzhalter wie 'tavern_main', wenn die Szene z.B. im Schnee, "
+            "in einer Höhle oder auf einem Schlachtfeld spielt.\n"
+            "2. 'background_prompt' soll eine präzise, bildhafte englische Beschreibung für einen 2D-Cartoon-Hintergrund sein "
+            "(Setting, Terrain/Architektur, Licht, Wetter/Tageszeit, Stimmung, Kamera-Framing).\n"
+            "3. 'direction' soll eine konkrete Regieanweisung für StoryPipe sein (Wer steht wo, was passiert visuell, Timing der Gags/Aktionen).\n"
+            "4. 'characters_in_scene' listet ALLE anwesenden Figuren (Spielercharaktere, Erzähler/GM falls im Bild, sowie nicht-sprechende Gegner/NPCs/Kreaturen) "
+            "inkl. körperlichem Zustand, etwaigen Kostüm-Overrides und Staging.\n"
+            "5. 'props_needed' listet alle Objekte/Props, die im Bild vorkommen müssen (z.B. Lippenstift, Keule, Waffen, Fackel, Monster).\n"
+            "6. 'visual_beats' listet 3-7 konkrete visuelle Aktionen/Gags/Reaktionen mit StoryPipe-kind "
+            "(camera|effect|expression|gesture|look|movement|other|pose|prop|sound|static).\n"
+            f"7. 'line_performances' vergibt für JEDE line_id des Clips eine passende 'performance' strikt aus dieser Liste: "
+            f"{json.dumps(perf_vocab, ensure_ascii=False)} "
+            "sowie 'delivery_style' aus ['normal', 'soft', 'whisper', 'loud', 'shout'] und 'delivery_intensity' (0.0-1.0).\n"
+            "Antworte AUSSCHLIESSLICH mit validem JSON."
+        )
+
+        user_prompt = (
+            f"Episode: {episode_title or '(unbekannt)'}\n"
+            f"Clip-ID: {clip.clip_id} | Titel: {clip.title}\n"
+            f"Clip-Grund: {clip.reason}\n"
+            f"{bg_hint}\n"
+            f"{prop_hint}\n\n"
+            "Gib JSON in genau diesem Format zurück:\n"
+            "{\n"
+            '  "background_id": "snake_case_slug",\n'
+            '  "background_view": "establishing",\n'
+            '  "background_prompt": "Detailed 2D cartoon background description in English (setting, terrain, lighting, weather, atmosphere, framing)",\n'
+            '  "summary": "Kurze prägnante Zusammenfassung was laut GM-Kontext in der Szene passiert",\n'
+            '  "direction": "Konkrete StoryPipe-Regieanweisung: Staging, physische Zustände, visuelle Aktionen, Kamera- & Comedy-Beats",\n'
+            '  "mood": "kurzer_stimmungs_tag",\n'
+            '  "gm_context_excerpt": "Kurze Zusammenfassung der entscheidenden GM-/Kontext-Hinweise aus dem Vorlauf",\n'
+            '  "characters_in_scene": [\n'
+            "    {\n"
+            '      "name": "Faruk",\n'
+            '      "role": "player_character",\n'
+            '      "species": "human",\n'
+            '      "state": "physical/emotional state from context",\n'
+            '      "costume_override": "optional wardrobe/outfit override or empty string",\n'
+            '      "staging": "where they stand and what they do visually"\n'
+            "    }\n"
+            "  ],\n"
+            '  "props_needed": [\n'
+            "    {\n"
+            '      "id": "prop_slug",\n'
+            '      "name": "Prop Name",\n'
+            '      "description": "Visual description for 2D cartoon asset generation",\n'
+            '      "holder": "Character name or scene",\n'
+            '      "attach": "held"\n'
+            "    }\n"
+            "  ],\n"
+            '  "visual_beats": [\n'
+            "    {\n"
+            '      "id": "B01.a1",\n'
+            '      "line_id": "clip_line_id_or_empty",\n'
+            '      "kind": "gesture",\n'
+            '      "description": "Concrete visual beat or gag",\n'
+            '      "actors": ["Faruk"]\n'
+            "    }\n"
+            "  ],\n"
+            '  "line_performances": {\n'
+            '    "LINE_ID": {"performance": "manic", "delivery_style": "loud", "delivery_intensity": 0.85, "note": "short acting note"}\n'
+            "  }\n"
+            "}\n\n"
+            "=== PRE-SCENE CONTEXT (GM & Spieler direkt vor dem Clip) ===\n"
+            + ("\n".join(pre_lines_txt) if pre_lines_txt else "(kein Vorlauf vorhanden)")
+            + "\n\n=== CLIP DIALOGUE LINES (diese Zeilen werden animiert) ===\n"
+            + "\n".join(clip_lines_txt)
+            + (
+                "\n\n=== POST-SCENE CONTEXT (direkt danach) ===\n" + "\n".join(post_lines_txt)
+                if post_lines_txt
+                else ""
+            )
+        )
+
+        raw = self.complete(system_prompt, user_prompt)
+        parsed = extract_json_payload(raw)
+        return parse_scene_context_response(
+            parsed,
+            clip,
+            known_backgrounds=known_backgrounds,
+            known_props=known_props,
+            allowed_performances=perf_vocab,
+            default_background=default_background,
+            source_window=source_window,
+        )

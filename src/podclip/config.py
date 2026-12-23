@@ -11,6 +11,23 @@ import yaml
 DEFAULT_LLM_BASE_URL = "https://ollama.com/v1"
 DEFAULT_LLM_MODEL = "glm-5.3-flash"
 
+# Standard StoryPipe v3 performance/expression vocabulary (used across production plans)
+DEFAULT_STORYPIPE_PERFORMANCES: tuple[str, ...] = (
+    "neutral",
+    "angry",
+    "deadpan",
+    "disbelief",
+    "fake_empathy",
+    "fascinated",
+    "glee",
+    "manic",
+    "sad",
+    "shock",
+    "skeptical",
+    "smug",
+    "worried",
+)
+
 PodcastMode = Literal["roleplay", "talk"]
 
 
@@ -70,6 +87,15 @@ class StoryPipeConfig:
             "Erzähler": {"rig": "dm_rig", "species": "human"},
         }
     )
+    known_backgrounds: list[str] = field(default_factory=list)
+    known_props: list[str] = field(default_factory=list)
+    allowed_performances: list[str] = field(
+        default_factory=lambda: list(DEFAULT_STORYPIPE_PERFORMANCES)
+    )
+    scene_context_enabled: bool = True
+    scene_context_top_n: int = 5
+    scene_context_lookback_seconds: float = 300.0
+    scene_context_lookahead_seconds: float = 30.0
 
 
 @dataclass
@@ -251,6 +277,20 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
         cfg.storypipe.exclude_ooc = bool(sp_raw.get("exclude_ooc", cfg.storypipe.exclude_ooc))
         if sp_raw.get("role_rigs"):
             cfg.storypipe.role_rigs = dict(sp_raw["role_rigs"])
+        if sp_raw.get("known_backgrounds"):
+            cfg.storypipe.known_backgrounds = [str(x) for x in sp_raw["known_backgrounds"]]
+        if sp_raw.get("known_props"):
+            cfg.storypipe.known_props = [str(x) for x in sp_raw["known_props"]]
+        if sp_raw.get("allowed_performances"):
+            cfg.storypipe.allowed_performances = [str(x) for x in sp_raw["allowed_performances"]]
+        if "scene_context_enabled" in sp_raw:
+            cfg.storypipe.scene_context_enabled = bool(sp_raw["scene_context_enabled"])
+        if "scene_context_top_n" in sp_raw:
+            cfg.storypipe.scene_context_top_n = int(sp_raw["scene_context_top_n"])
+        if "scene_context_lookback_seconds" in sp_raw:
+            cfg.storypipe.scene_context_lookback_seconds = float(sp_raw["scene_context_lookback_seconds"])
+        if "scene_context_lookahead_seconds" in sp_raw:
+            cfg.storypipe.scene_context_lookahead_seconds = float(sp_raw["scene_context_lookahead_seconds"])
 
     vc_raw = raw.get("video_clip") or {}
     if vc_raw:

@@ -88,6 +88,72 @@ class VisualCue:
     query: str | None = None
 
 
+
+@dataclass
+class SceneCharacter:
+    name: str
+    role: str = ""  # e.g. player_character | gm | npc | enemy | creature
+    rig_hint: str = ""
+    species: str = "human"
+    state: str = ""  # physical/emotional state, e.g. "naked, shivering in snow"
+    costume_override: str = ""  # optional wardrobe/outfit override slug or label
+    staging: str = ""  # visual placement/action description
+
+
+@dataclass
+class SceneProp:
+    id: str  # clean StoryPipe prop slug
+    name: str = ""
+    description: str = ""
+    holder: str = ""  # character name or "scene"
+    attach: str = "scene"  # held | scene | screen
+    exists_in_library: bool = False
+
+
+@dataclass
+class VisualBeat:
+    id: str
+    description: str
+    kind: str = "other"  # StoryPipe action kind enum
+    line_id: str = ""
+    actors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LinePerformance:
+    performance: str = "neutral"
+    delivery_style: str = "normal"  # normal | soft | whisper | loud | shout
+    delivery_intensity: float = 0.7
+    note: str = ""
+
+
+@dataclass
+class SceneContext:
+    background_id: str = ""
+    background_view: str = "establishing"
+    background_exists_in_library: bool = False
+    background_prompt: str = ""
+    summary: str = ""
+    direction: str = ""
+    mood: str = ""
+    characters_in_scene: list[SceneCharacter] = field(default_factory=list)
+    props_needed: list[SceneProp] = field(default_factory=list)
+    visual_beats: list[VisualBeat] = field(default_factory=list)
+    line_performances: dict[str, LinePerformance] = field(default_factory=dict)
+    gm_context_excerpt: str = ""
+    source_window: list[float] | None = None
+
+    def apply_to_clip_lines(self, clip: ClipCandidate) -> None:
+        """Propagate extracted line_performances onto the clip's ClipLine objects."""
+        if not self.line_performances:
+            return
+        all_lines = list(clip.lines) + (list(clip.cold_open.lines) if clip.cold_open else [])
+        for ln in all_lines:
+            lp = self.line_performances.get(ln.line_id)
+            if lp and lp.performance:
+                ln.performance = lp.performance
+
+
 @dataclass
 class ClipCandidate:
     clip_id: str
@@ -99,6 +165,7 @@ class ClipCandidate:
     segments: list[ClipSegment] = field(default_factory=list)
     lines: list[ClipLine] = field(default_factory=list)
     visual_cues: list[VisualCue] = field(default_factory=list)
+    scene_context: SceneContext | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def ordered_lines(self, exclude_ooc: bool = False) -> list[ClipLine]:
@@ -202,6 +269,75 @@ class ClipManifest:
                 query=vc.get("query"),
             )
 
+
+        def _parse_scene_context(sc_raw: dict[str, Any] | None) -> SceneContext | None:
+            if not sc_raw or not isinstance(sc_raw, dict):
+                return None
+            chars = [
+                SceneCharacter(
+                    name=str(ch.get("name", "")),
+                    role=str(ch.get("role", "")),
+                    rig_hint=str(ch.get("rig_hint", "")),
+                    species=str(ch.get("species", "human")),
+                    state=str(ch.get("state", "")),
+                    costume_override=str(ch.get("costume_override", "")),
+                    staging=str(ch.get("staging", "")),
+                )
+                for ch in (sc_raw.get("characters_in_scene") or [])
+                if isinstance(ch, dict) and ch.get("name")
+            ]
+            props = [
+                SceneProp(
+                    id=str(pr.get("id", "")),
+                    name=str(pr.get("name", "")),
+                    description=str(pr.get("description", "")),
+                    holder=str(pr.get("holder", "")),
+                    attach=str(pr.get("attach", "scene")),
+                    exists_in_library=bool(pr.get("exists_in_library", False)),
+                )
+                for pr in (sc_raw.get("props_needed") or [])
+                if isinstance(pr, dict) and pr.get("id")
+            ]
+            beats = [
+                VisualBeat(
+                    id=str(vb.get("id", "")),
+                    description=str(vb.get("description", "")),
+                    kind=str(vb.get("kind", "other")),
+                    line_id=str(vb.get("line_id", "")),
+                    actors=[str(a) for a in (vb.get("actors") or [])],
+                )
+                for vb in (sc_raw.get("visual_beats") or [])
+                if isinstance(vb, dict) and vb.get("description")
+            ]
+            line_perfs: dict[str, LinePerformance] = {}
+            for lid, lpd in (sc_raw.get("line_performances") or {}).items():
+                if isinstance(lpd, str):
+                    line_perfs[str(lid)] = LinePerformance(performance=lpd)
+                elif isinstance(lpd, dict):
+                    line_perfs[str(lid)] = LinePerformance(
+                        performance=str(lpd.get("performance", "neutral")),
+                        delivery_style=str(lpd.get("delivery_style", "normal")),
+                        delivery_intensity=float(lpd.get("delivery_intensity", 0.7)),
+                        note=str(lpd.get("note", "")),
+                    )
+            sw_raw = sc_raw.get("source_window")
+            sw = [float(sw_raw[0]), float(sw_raw[1])] if isinstance(sw_raw, (list, tuple)) and len(sw_raw) == 2 else None
+            return SceneContext(
+                background_id=str(sc_raw.get("background_id", "")),
+                background_view=str(sc_raw.get("background_view", "establishing")),
+                background_exists_in_library=bool(sc_raw.get("background_exists_in_library", False)),
+                background_prompt=str(sc_raw.get("background_prompt", "")),
+                summary=str(sc_raw.get("summary", "")),
+                direction=str(sc_raw.get("direction", "")),
+                mood=str(sc_raw.get("mood", "")),
+                characters_in_scene=chars,
+                props_needed=props,
+                visual_beats=beats,
+                line_performances=line_perfs,
+                gm_context_excerpt=str(sc_raw.get("gm_context_excerpt", "")),
+                source_window=sw,
+            )
+
         clips: list[ClipCandidate] = []
         for cd in data.get("clips", []):
             co_raw = cd.get("cold_open")
@@ -227,6 +363,7 @@ class ClipManifest:
                     segments=segments,
                     lines=lines,
                     visual_cues=visual_cues,
+                    scene_context=_parse_scene_context(cd.get("scene_context")),
                     metadata=dict(cd.get("metadata", {})),
                 )
             )

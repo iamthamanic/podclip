@@ -11,7 +11,9 @@ from .config import load_config, parse_cast_overrides
 from .exporters import get_exporter
 from .ingest import EpisodeStateStore, fetch_rss_episodes
 from .manifest import ClipManifest, apply_review_csv, export_review_csv
-from .pipeline import analyze_episode
+from .pipeline import analyze_episode, enrich_clips_scene_context
+from .transcribe import TranscriptSegment
+from .manifest import WordTiming
 from .sheets import pull_approvals_from_sheet, push_manifest_to_sheet
 from .voices import VoiceDB
 from .webhook import notify_webhook
@@ -27,6 +29,10 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         cfg.cache_dir = args.cache_dir
     if args.no_prefilter:
         cfg.prefilter.enabled = False
+    if getattr(args, "no_scene_context", False):
+        cfg.storypipe.scene_context_enabled = False
+    if getattr(args, "scene_context_top_n", None) is not None:
+        cfg.storypipe.scene_context_top_n = int(args.scene_context_top_n)
 
     overrides = parse_cast_overrides(args.cast_override)
 
@@ -120,6 +126,42 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
         print(f"[{processed}] {ep.episode_id}: {len(manifest.clips)} clips -> {out_path}")
 
     print(f"Backfill complete. Processed {processed} episode(s).")
+    return 0
+
+
+
+def _cmd_enrich_scenes(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.model:
+        cfg.llm.model = args.model
+    manifest = ClipManifest.load(args.manifest)
+    raw_segs = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+    segments = [
+        TranscriptSegment(
+            segment_id=str(s["segment_id"]),
+            start=float(s["start"]),
+            end=float(s["end"]),
+            text=str(s["text"]),
+            speaker_id=str(s.get("speaker_id") or "SPEAKER_00"),
+            words=[
+                WordTiming(word=str(w["word"]), start=float(w["start"]), end=float(w["end"]))
+                for w in (s.get("words") or [])
+            ],
+        )
+        for s in raw_segs
+    ]
+    clip_ids = [c.strip() for c in args.clip_ids.split(",") if c.strip()] if args.clip_ids else None
+    count = enrich_clips_scene_context(
+        manifest.clips,
+        segments,
+        cfg,
+        episode_title=manifest.source.title,
+        top_n=args.top_n,
+        clip_ids=clip_ids,
+        overwrite=args.overwrite,
+    )
+    out_path = manifest.save(args.out or args.manifest)
+    print(f"Enriched {count} clip(s) with GM scene context -> {out_path}")
     return 0
 
 
@@ -272,6 +314,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--cache-dir", default=None, help="Optional local audio cache directory")
     p_an.add_argument("--samples-dir", default=None, help="Optional dir for unknown-speaker 5-10s WAV samples")
     p_an.add_argument("--no-prefilter", action="store_true", help="Disable local audio energy pre-filter")
+    p_an.add_argument("--no-scene-context", action="store_true", help="Disable GM scene-context extraction for StoryPipe")
+    p_an.add_argument("--scene-context-top-n", type=int, default=None, help="Number of top clips to enrich with GM scene context")
     p_an.set_defaults(func=_cmd_analyze)
 
     # backfill
@@ -293,6 +337,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bf.add_argument("--backend", default=None, help="Transcription backend")
     p_bf.add_argument("--no-prefilter", action="store_true", help="Disable audio energy pre-filter")
     p_bf.set_defaults(func=_cmd_backfill)
+
+
+    # enrich-scenes
+    p_es = sub.add_parser("enrich-scenes", help="Extract GM scene context into clip_manifest.json from a full transcript")
+    p_es.add_argument("--manifest", required=True, help="Path to clip_manifest.json")
+    p_es.add_argument("--transcript", required=True, help="Path to full_transcript.json")
+    p_es.add_argument("--out", default=None, help="Output manifest path (defaults to overwriting --manifest)")
+    p_es.add_argument("--clip-ids", default=None, help="Comma-separated clip_ids to enrich")
+    p_es.add_argument("--top-n", type=int, default=3, help="Enrich Top-N highest-scoring clips if --clip-ids omitted")
+    p_es.add_argument("--model", default=None, help="Override LLM model")
+    p_es.add_argument("--overwrite", action="store_true", help="Re-extract scene_context even if already present")
+    p_es.set_defaults(func=_cmd_enrich_scenes)
 
     # export
     p_ex = sub.add_parser("export", help="Export clips from clip_manifest.json via a pluggable exporter")

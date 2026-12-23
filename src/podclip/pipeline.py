@@ -11,10 +11,10 @@ from pathlib import Path
 
 from .config import PodclipConfig, PodcastMode
 from .ingest import prepare_media
-from .llm import LLMClient
-from .manifest import ClipManifest, UnknownSpeaker
+from .llm import LLMClient, build_fallback_scene_context
+from .manifest import ClipCandidate, ClipManifest, UnknownSpeaker
 from .prefilter import EnergyWindow, detect_energy_windows
-from .transcribe import TranscriptionBackend, get_transcription_backend
+from .transcribe import TranscriptSegment, TranscriptionBackend, get_transcription_backend
 from .voices import VoiceDB, compute_embedding, extract_unknown_speaker_sample
 
 
@@ -162,6 +162,23 @@ def analyze_episode(
             podcast_mode=eff_mode,
         )
 
+        scene_enriched = 0
+        if (
+            eff_mode == "roleplay"
+            and config.storypipe.scene_context_enabled
+            and config.storypipe.scene_context_top_n > 0
+            and clips
+        ):
+            scene_enriched = enrich_clips_scene_context(
+                clips,
+                segments,
+                config,
+                llm_client=llm,
+                roles=roles,
+                speaker_info=speaker_info,
+                episode_title=media.source.title,
+            )
+
         return ClipManifest(
             source=media.source,
             clips=clips,
@@ -174,5 +191,62 @@ def analyze_episode(
                 "llm_model": config.llm.model,
                 "transcribe_backend": tr_backend.name,
                 "energy_windows_detected": len(energy_windows),
+                "scene_context_enriched": scene_enriched,
             },
         )
+
+
+def enrich_clips_scene_context(
+    clips: list[ClipCandidate],
+    full_segments: list[TranscriptSegment],
+    config: PodclipConfig,
+    *,
+    llm_client: LLMClient | None = None,
+    roles: dict[str, str] | None = None,
+    speaker_info: dict[str, dict[str, str]] | None = None,
+    episode_title: str = "",
+    top_n: int | None = None,
+    clip_ids: list[str] | None = None,
+    overwrite: bool = False,
+) -> int:
+    """Enrich selected (or Top-N) clips with GM scene context from the surrounding episode transcript.
+
+    Falls back gracefully to a deterministic minimal SceneContext if the LLM is unavailable or fails.
+    Returns the number of clips enriched.
+    """
+    sp_cfg = config.storypipe
+    if clip_ids:
+        wanted = set(clip_ids)
+        targets = [c for c in clips if c.clip_id in wanted]
+    else:
+        limit = sp_cfg.scene_context_top_n if top_n is None else int(top_n)
+        if limit <= 0:
+            return 0
+        targets = sorted(clips, key=lambda c: c.score, reverse=True)[:limit]
+
+    llm = llm_client or LLMClient(config.llm)
+    enriched = 0
+    for clip in targets:
+        if clip.scene_context is not None and not overwrite:
+            continue
+        try:
+            clip.scene_context = llm.extract_scene_context(
+                clip,
+                full_segments,
+                roles=roles,
+                speaker_info=speaker_info,
+                known_backgrounds=sp_cfg.known_backgrounds or None,
+                known_props=sp_cfg.known_props or None,
+                allowed_performances=sp_cfg.allowed_performances or None,
+                lookback_seconds=sp_cfg.scene_context_lookback_seconds,
+                lookahead_seconds=sp_cfg.scene_context_lookahead_seconds,
+                episode_title=episode_title,
+                default_background=sp_cfg.default_background,
+            )
+        except Exception:
+            clip.scene_context = build_fallback_scene_context(
+                clip,
+                default_background=sp_cfg.default_background,
+            )
+        enriched += 1
+    return enriched

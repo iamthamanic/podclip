@@ -1,19 +1,24 @@
-"""StoryPipe v3 Exporter (v1, fully implemented).
+"""StoryPipe v3 Exporter (v2, with GM Scene-Context & scene_brief.json handoff).
 
 Uses each line's spoken character (falling back to role / speaker_name) for StoryPipe cast binding,
-while recording real speaker_id + speaker_name provenance in metadata.json and voice approval notes.
+records real speaker_id + speaker_name provenance in metadata.json and voice approval notes,
+and populates episode.plan.json + scene_brief.json from clip.scene_context so StoryPipe can build
+scenes directly without guessing.
 """
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import PodclipConfig
+from ..config import DEFAULT_STORYPIPE_PERFORMANCES, PodclipConfig
 from ..ingest import slugify_id
-from ..manifest import ClipCandidate, ClipLine, ClipManifest
+from ..llm import STORYPIPE_ACTION_KINDS, STORYPIPE_DELIVERY_STYLES
+from ..manifest import ClipCandidate, ClipLine, ClipManifest, SceneContext
 from .base import ExportResult, Exporter
 
 DEFAULT_ACTOR_SLOTS: list[tuple[str, list[float]]] = [
@@ -78,6 +83,161 @@ def _bcp47(lang: str) -> str:
     if low == "en":
         return "en-US"
     return low
+
+
+def _action_id(raw: str, fallback_idx: int) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (raw or "").strip()).strip("_.-")
+    if not cleaned or not cleaned[0].isalnum():
+        return f"B01.a{fallback_idx}"
+    return cleaned[:96]
+
+
+def _build_scene_brief(
+    *,
+    manifest: ClipManifest,
+    clip: ClipCandidate,
+    sc: SceneContext | None,
+    cast: dict[str, dict[str, Any]],
+    bg_id: str,
+    bg_view: str,
+    config: PodclipConfig,
+) -> dict[str, Any]:
+    """Build a structured scene_brief.json handoff so StoryPipe knows every asset & staging detail."""
+    sp_cfg = config.storypipe
+    known_bg_set = {slugify_id(b.lower()) for b in sp_cfg.known_backgrounds if b}
+    known_prop_set = {slugify_id(p.lower()) for p in sp_cfg.known_props if p}
+    known_rig_roles = set(sp_cfg.role_rigs.keys())
+
+    bg_exists = sc.background_exists_in_library if sc is not None else (bg_id in known_bg_set)
+    bg_prompt = sc.background_prompt if sc is not None else ""
+
+    speaking_roles = set(cast.keys())
+    characters_and_states: list[dict[str, Any]] = []
+    costume_overrides: list[dict[str, str]] = []
+    non_speaking_npcs: list[dict[str, Any]] = []
+
+    if sc and sc.characters_in_scene:
+        for ch in sc.characters_in_scene:
+            ch_dict = asdict(ch)
+            is_speaking = ch.name in speaking_roles
+            ch_dict["speaking_in_clip"] = is_speaking
+            ch_dict["rig_configured"] = ch.name in known_rig_roles
+            characters_and_states.append(ch_dict)
+            if ch.costume_override:
+                costume_overrides.append(
+                    {
+                        "character": ch.name,
+                        "costume_override": ch.costume_override,
+                        "state": ch.state,
+                    }
+                )
+            if not is_speaking:
+                non_speaking_npcs.append(
+                    {
+                        "name": ch.name,
+                        "role": ch.role or "npc",
+                        "species": ch.species or "human",
+                        "state": ch.state,
+                        "staging": ch.staging,
+                    }
+                )
+    else:
+        for role, cinfo in cast.items():
+            characters_and_states.append(
+                {
+                    "name": role,
+                    "role": "gm" if role.lower() in {"erzähler", "gm", "dm", "narrator"} else "player_character",
+                    "rig_hint": cinfo["rig"],
+                    "species": cinfo["species"],
+                    "state": "",
+                    "costume_override": "",
+                    "staging": "",
+                    "speaking_in_clip": True,
+                    "rig_configured": role in known_rig_roles,
+                }
+            )
+
+    props_list: list[dict[str, Any]] = []
+    props_to_generate: list[dict[str, str]] = []
+    props_to_reuse: list[str] = []
+    if sc and sc.props_needed:
+        for pr in sc.props_needed:
+            pid = slugify_id(pr.id.lower())
+            exists = pr.exists_in_library or (pid in known_prop_set)
+            props_list.append(
+                {
+                    "id": pid,
+                    "name": pr.name or pid,
+                    "description": pr.description,
+                    "holder": pr.holder,
+                    "attach": pr.attach,
+                    "exists_in_library": exists,
+                    "action_needed": "reuse_existing" if exists else "generate_new",
+                }
+            )
+            if exists:
+                props_to_reuse.append(pid)
+            else:
+                props_to_generate.append(
+                    {
+                        "id": pid,
+                        "name": pr.name or pid,
+                        "description": pr.description,
+                        "holder": pr.holder,
+                    }
+                )
+
+    rigs_checklist = [
+        {
+            "character": role,
+            "rig": cinfo["rig"],
+            "species": cinfo["species"],
+            "configured_in_podclip": role in known_rig_roles,
+        }
+        for role, cinfo in cast.items()
+    ]
+
+    return {
+        "schema_version": "1.0",
+        "kind": "podclip.storypipe_scene_brief",
+        "episode_id": manifest.source.episode_id,
+        "clip_id": clip.clip_id,
+        "title": clip.title,
+        "score": clip.score,
+        "summary": sc.summary if sc else (clip.reason or clip.title),
+        "direction": sc.direction if sc else (clip.reason or clip.title),
+        "mood": sc.mood if sc else "",
+        "gm_context_excerpt": sc.gm_context_excerpt if sc else "",
+        "source_window_seconds": sc.source_window if sc else None,
+        "background": {
+            "id": bg_id,
+            "view": bg_view,
+            "exists_in_library": bg_exists,
+            "action_needed": "reuse_existing" if bg_exists else "generate_new",
+            "generation_prompt": bg_prompt,
+        },
+        "characters_and_states": characters_and_states,
+        "props_needed": props_list,
+        "visual_beats": [asdict(b) for b in sc.visual_beats] if sc else [],
+        "line_performances": (
+            {lid: asdict(lp) for lid, lp in sc.line_performances.items()}
+            if sc
+            else {}
+        ),
+        "missing_assets_checklist": {
+            "backgrounds_to_generate": (
+                []
+                if bg_exists
+                else [{"id": bg_id, "view": bg_view, "generation_prompt": bg_prompt}]
+            ),
+            "backgrounds_to_reuse": [bg_id] if bg_exists else [],
+            "rigs_to_verify_or_create": rigs_checklist,
+            "costume_overrides_needed": costume_overrides,
+            "props_to_generate": props_to_generate,
+            "props_to_reuse": props_to_reuse,
+            "non_speaking_npcs_or_creatures": non_speaking_npcs,
+        },
+    }
 
 
 class StoryPipeExporter(Exporter):
@@ -152,6 +312,14 @@ class StoryPipeExporter(Exporter):
         if not ordered_lines:
             raise ValueError(f"Clip {clip.clip_id} has no exportable lines (after OOC filtering).")
 
+        sc = clip.scene_context
+        allowed_perfs = {
+            p.strip().lower()
+            for p in (sp_cfg.allowed_performances or list(DEFAULT_STORYPIPE_PERFORMANCES))
+            if p
+        }
+        allowed_perfs.add("neutral")
+
         clip_slug = slugify_id(f"{manifest.source.episode_id}_{clip.clip_id}")
         clip_dir = out_root / clip_slug
         takes_dir = clip_dir / "takes"
@@ -166,10 +334,19 @@ class StoryPipeExporter(Exporter):
         takes_by_voice: dict[str, dict[str, str]] = {}
         voice_display: dict[str, str] = {}
         voice_real_speakers: dict[str, set[str]] = {}
+        voice_performances: dict[str, set[str]] = {}
         actors: list[dict[str, Any]] = []
+        actor_id_by_role: dict[str, str] = {}
         plan_lines: list[dict[str, Any]] = []
         plan_shots: list[dict[str, Any]] = []
         line_provenance: list[dict[str, Any]] = []
+
+        # Map scene character metadata by lowercase name for quick lookup
+        scene_char_by_name = {
+            ch.name.strip().lower(): ch
+            for ch in (sc.characters_in_scene if sc else [])
+            if ch.name
+        }
 
         char_order: list[str] = []
         for idx, ln in enumerate(ordered_lines, start=1):
@@ -179,9 +356,10 @@ class StoryPipeExporter(Exporter):
 
             if character not in cast:
                 char_order.append(character)
+                scene_ch = scene_char_by_name.get(character.lower())
                 rig_cfg = sp_cfg.role_rigs.get(character) or {
-                    "rig": slugify_id(f"{char_slug}_rig"),
-                    "species": "human",
+                    "rig": (scene_ch.rig_hint if scene_ch and scene_ch.rig_hint else slugify_id(f"{char_slug}_rig")),
+                    "species": (scene_ch.species if scene_ch and scene_ch.species else "human"),
                 }
                 cast[character] = {
                     "rig": slugify_id(rig_cfg["rig"]),
@@ -191,6 +369,7 @@ class StoryPipeExporter(Exporter):
                 takes_by_voice[voice_id] = {}
                 voice_display[voice_id] = f"{character} (Podclip Import)"
                 voice_real_speakers[voice_id] = set()
+                voice_performances[voice_id] = {"neutral"}
 
             voice_real_speakers[voice_id].add(f"{ln.speaker_name} [{ln.speaker_id}]")
 
@@ -207,23 +386,38 @@ class StoryPipeExporter(Exporter):
             takes_by_voice[voice_id][sp_line_id] = wav_rel
             artifacts.append(str(wav_abs))
 
-            plan_lines.append(
-                {
-                    "id": sp_line_id,
-                    "speaker": character,
-                    "text": ln.text.strip(),
-                    "performance": ln.performance or "neutral",
+            # Resolve validated performance & delivery from SceneContext (falling back to ClipLine)
+            lp = sc.line_performances.get(ln.line_id) if sc else None
+            raw_perf = (lp.performance if lp else ln.performance) or "neutral"
+            clean_perf = raw_perf.strip().lower()
+            if clean_perf not in allowed_perfs:
+                clean_perf = "neutral"
+            voice_performances[voice_id].add(clean_perf)
+
+            plan_line: dict[str, Any] = {
+                "id": sp_line_id,
+                "speaker": character,
+                "text": ln.text.strip(),
+                "performance": clean_perf,
+            }
+            if lp and lp.delivery_style in STORYPIPE_DELIVERY_STYLES and lp.delivery_style != "normal":
+                plan_line["delivery"] = {
+                    "style": lp.delivery_style,
+                    "intensity": round(max(0.0, min(1.0, float(lp.delivery_intensity))), 2),
                 }
-            )
-            plan_shots.append(
-                {
-                    "id": f"S{idx:03d}",
-                    "line_id": sp_line_id,
-                    "camera": sp_cfg.default_camera,
-                    "focus": character,
-                    "transition": "hard_cut",
-                }
-            )
+            plan_lines.append(plan_line)
+
+            shot_entry: dict[str, Any] = {
+                "id": f"S{idx:03d}",
+                "line_id": sp_line_id,
+                "camera": sp_cfg.default_camera,
+                "focus": character,
+                "transition": "hard_cut",
+            }
+            if clean_perf != "neutral":
+                shot_entry["emotion"] = clean_perf
+            plan_shots.append(shot_entry)
+
             line_provenance.append(
                 {
                     "line_id": sp_line_id,
@@ -231,6 +425,7 @@ class StoryPipeExporter(Exporter):
                     "speaker_name": ln.speaker_name,
                     "character": character,
                     "role": ln.role,
+                    "performance": clean_perf,
                     "is_cold_open": ln.is_cold_open,
                     "wav": wav_rel,
                 }
@@ -238,15 +433,99 @@ class StoryPipeExporter(Exporter):
 
         for r_idx, character in enumerate(char_order):
             view, pos = DEFAULT_ACTOR_SLOTS[r_idx % len(DEFAULT_ACTOR_SLOTS)]
-            actors.append(
-                {
-                    "id": slugify_id(f"actor_{character.lower()}"),
-                    "role": character,
-                    "view": view,
-                    "position": pos,
-                    "scale": 1.0,
-                }
+            actor_id = slugify_id(f"actor_{character.lower()}")
+            actor_id_by_role[character.lower()] = actor_id
+            actor_entry: dict[str, Any] = {
+                "id": actor_id,
+                "role": character,
+                "view": view,
+                "position": pos,
+                "scale": 1.0,
+            }
+            scene_ch = scene_char_by_name.get(character.lower())
+            if scene_ch and scene_ch.costume_override:
+                actor_entry["costume"] = slugify_id(scene_ch.costume_override.lower())
+            actors.append(actor_entry)
+
+        bg_id = slugify_id((sc.background_id if (sc and sc.background_id) else sp_cfg.default_background).lower())
+        bg_view = (sc.background_view if (sc and sc.background_view) else "establishing")
+
+        if sc and sc.direction:
+            direction_text = sc.direction.strip()
+        else:
+            direction_text = (
+                f"Podclip export ({'with Cold-Open' if clip.cold_open else 'standard'}). "
+                f"Source episode: {manifest.source.episode_id}"
             )
+
+        block_obj: dict[str, Any] = {
+            "id": "B01_main",
+            "background": {
+                "id": bg_id,
+                "view": bg_view,
+            },
+            "direction": direction_text,
+            "actors": actors,
+            "lines": plan_lines,
+            "shots": plan_shots,
+        }
+
+        # Populate block.props from SceneContext (strictly StoryPipe v3 compliant)
+        if sc and sc.props_needed:
+            block_props: list[dict[str, Any]] = []
+            seen_prop_ids: set[str] = set()
+            for pr in sc.props_needed:
+                pid = slugify_id(pr.id.lower())
+                if not pid or pid in seen_prop_ids:
+                    continue
+                seen_prop_ids.add(pid)
+                prop_entry: dict[str, Any] = {"id": pid}
+                holder_actor = actor_id_by_role.get((pr.holder or "").strip().lower())
+                if pr.attach == "held" and holder_actor:
+                    prop_entry["held_by"] = {"actor": holder_actor, "anchor": "right_hand"}
+                elif pr.attach == "screen":
+                    prop_entry["attach"] = "screen"
+                elif holder_actor:
+                    prop_entry["attach"] = holder_actor
+                block_props.append(prop_entry)
+            if block_props:
+                block_obj["props"] = block_props
+
+        # Populate block.actions from SceneContext visual_beats (strictly StoryPipe v3 compliant)
+        if sc and sc.visual_beats:
+            block_actions: list[dict[str, Any]] = []
+            seen_act_ids: set[str] = set()
+            for b_idx, vb in enumerate(sc.visual_beats, start=1):
+                if not vb.description.strip():
+                    continue
+                aid = _action_id(vb.id, b_idx)
+                if aid in seen_act_ids:
+                    aid = f"B01.a{b_idx}"
+                seen_act_ids.add(aid)
+                kind = vb.kind if vb.kind in STORYPIPE_ACTION_KINDS else "other"
+                block_actions.append(
+                    {
+                        "id": aid,
+                        "text": vb.description.strip(),
+                        "kind": kind,
+                    }
+                )
+            if block_actions:
+                block_obj["actions"] = block_actions
+
+        plan_notes: list[str] = []
+        if clip.reason:
+            plan_notes.append(clip.reason)
+        if sc:
+            if sc.summary and sc.summary != clip.reason:
+                plan_notes.append(f"Scene summary: {sc.summary}")
+            if sc.background_prompt:
+                bg_status = "existing library background" if sc.background_exists_in_library else "NEW background to generate"
+                plan_notes.append(f"Background ({bg_id}, {bg_status}): {sc.background_prompt}")
+            if sc.props_needed:
+                prop_names = ", ".join(f"{p.id} ({p.name or p.id})" for p in sc.props_needed)
+                plan_notes.append(f"Props needed: {prop_names}")
+            plan_notes.append("Full scene builder handoff & missing-assets checklist: see scene_brief.json")
 
         episode_plan: dict[str, Any] = {
             "schema_version": "3.3",
@@ -255,24 +534,9 @@ class StoryPipeExporter(Exporter):
             "title": clip.title,
             "language": lang_tag,
             "status": "draft",
-            "notes": [clip.reason] if clip.reason else [],
+            "notes": plan_notes,
             "cast": cast,
-            "blocks": [
-                {
-                    "id": "B01_main",
-                    "background": {
-                        "id": slugify_id(sp_cfg.default_background),
-                        "view": "establishing",
-                    },
-                    "direction": (
-                        f"Podclip export ({'with Cold-Open' if clip.cold_open else 'standard'}). "
-                        f"Source episode: {manifest.source.episode_id}"
-                    ),
-                    "actors": actors,
-                    "lines": plan_lines,
-                    "shots": plan_shots,
-                }
-            ],
+            "blocks": [block_obj],
         }
 
         plan_path = clip_dir / "episode.plan.json"
@@ -281,6 +545,23 @@ class StoryPipeExporter(Exporter):
             encoding="utf-8",
         )
         artifacts.append(str(plan_path))
+
+        # Write scene_brief.json for StoryPipe's scene builder
+        scene_brief = _build_scene_brief(
+            manifest=manifest,
+            clip=clip,
+            sc=sc,
+            cast=cast,
+            bg_id=bg_id,
+            bg_view=bg_view,
+            config=config,
+        )
+        brief_path = clip_dir / "scene_brief.json"
+        brief_path.write_text(
+            json.dumps(scene_brief, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        artifacts.append(str(brief_path))
 
         now_utc = datetime.now(timezone.utc).isoformat()
         voice_files: list[str] = []
@@ -294,6 +575,11 @@ class StoryPipeExporter(Exporter):
                 "display_name": voice_display[voice_id],
                 "provider": "import",
                 "language": lang_tag,
+                "capabilities": {
+                    "performances": sorted(voice_performances[voice_id]),
+                    "speed_control": False,
+                    "emotion_control": False,
+                },
                 "approval": {
                     "status": "approved",
                     "by": "podclip",
@@ -327,9 +613,12 @@ class StoryPipeExporter(Exporter):
             "score": clip.score,
             "reason": clip.reason,
             "has_cold_open": clip.cold_open is not None,
+            "has_scene_context": sc is not None,
+            "background_id": bg_id,
             "cast_map": manifest.cast_map,
             "line_provenance": line_provenance,
             "episode_plan_path": str(plan_path),
+            "scene_brief_path": str(brief_path),
             "voice_registry_paths": voice_files,
             "tags": clip.metadata.get("tags", []),
             "caption_copy": clip.metadata.get("caption_copy", ""),
@@ -345,6 +634,7 @@ class StoryPipeExporter(Exporter):
             "clip_id": clip.clip_id,
             "clip_dir": str(clip_dir),
             "episode_plan_path": str(plan_path),
+            "scene_brief_path": str(brief_path),
             "voice_registry_paths": voice_files,
             "metadata_path": str(meta_path),
             "line_count": len(plan_lines),

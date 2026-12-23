@@ -14,6 +14,7 @@ from .ingest import prepare_media
 from .llm import LLMClient, build_fallback_scene_context
 from .manifest import ClipCandidate, ClipManifest, UnknownSpeaker
 from .prefilter import EnergyWindow, detect_energy_windows
+from .series_repo import apply_series_repo
 from .transcribe import TranscriptSegment, TranscriptionBackend, get_transcription_backend
 from .voices import VoiceDB, compute_embedding, extract_unknown_speaker_sample
 
@@ -34,8 +35,10 @@ def analyze_episode(
     guid: str | None = None,
     published_at: str | None = None,
     unknown_samples_dir: str | Path | None = None,
+    series_repo: str | Path | None = None,
 ) -> ClipManifest:
     """Run the full analysis pipeline on a single podcast/video source and return a ClipManifest."""
+    apply_series_repo(config, series_repo)
     tr_backend = backend or get_transcription_backend(
         backend=config.transcribe.backend,
         model=config.transcribe.model,
@@ -151,6 +154,7 @@ def analyze_episode(
                 known_roles=known_roles,
                 speaker_hints=speaker_info,
                 campaign_id=eff_cid,
+                character_profiles=config.storypipe.character_notes or None,
             )
 
         clips = llm.score_clips(
@@ -208,12 +212,14 @@ def enrich_clips_scene_context(
     top_n: int | None = None,
     clip_ids: list[str] | None = None,
     overwrite: bool = False,
+    series_repo: str | Path | None = None,
 ) -> int:
     """Enrich selected (or Top-N) clips with GM scene context from the surrounding episode transcript.
 
     Falls back gracefully to a deterministic minimal SceneContext if the LLM is unavailable or fails.
     Returns the number of clips enriched.
     """
+    apply_series_repo(config, series_repo)
     sp_cfg = config.storypipe
     if clip_ids:
         wanted = set(clip_ids)
@@ -238,6 +244,7 @@ def enrich_clips_scene_context(
                 known_backgrounds=sp_cfg.known_backgrounds or None,
                 known_props=sp_cfg.known_props or None,
                 allowed_performances=sp_cfg.allowed_performances or None,
+                character_profiles=sp_cfg.character_notes or None,
                 lookback_seconds=sp_cfg.scene_context_lookback_seconds,
                 lookahead_seconds=sp_cfg.scene_context_lookahead_seconds,
                 episode_title=episode_title,

@@ -80,15 +80,12 @@ class StoryPipeConfig:
     default_background: str = "tavern_main"
     default_camera: str = "medium"
     exclude_ooc: bool = True
-    role_rigs: dict[str, dict[str, str]] = field(
-        default_factory=lambda: {
-            "Faruk": {"rig": "faruk_rig", "species": "human"},
-            "Gumo": {"rig": "gumo_rig", "species": "goblin"},
-            "Erzähler": {"rig": "dm_rig", "species": "human"},
-        }
-    )
+    series_repo: str = ""
+    role_rigs: dict[str, dict[str, str]] = field(default_factory=dict)
     known_backgrounds: list[str] = field(default_factory=list)
     known_props: list[str] = field(default_factory=list)
+    known_rigs: list[str] = field(default_factory=list)
+    character_notes: dict[str, dict[str, Any]] = field(default_factory=dict)
     allowed_performances: list[str] = field(
         default_factory=lambda: list(DEFAULT_STORYPIPE_PERFORMANCES)
     )
@@ -130,7 +127,7 @@ class SheetsConfig:
 
 @dataclass
 class PodclipConfig:
-    podcast_name: str = "Verprügelt mit Drachen"
+    podcast_name: str = ""
     podcast_mode: PodcastMode = "roleplay"  # "roleplay" (DnD/RPG) | "talk" (normal podcasts)
     rss_url: str = ""
     language: str = "de"
@@ -138,7 +135,7 @@ class PodclipConfig:
     campaigns: dict[str, CampaignConfig] = field(default_factory=dict)
     cast_overrides: dict[str, str] = field(default_factory=dict)  # per-episode speaker_id -> character
     known_roles: list[str] = field(
-        default_factory=lambda: ["Faruk", "Gumo", "Erzähler", "OOC"]
+        default_factory=lambda: ["Erzähler", "OOC"]
     )
     cache_dir: str = ""
     webhook_url: str = ""
@@ -270,7 +267,9 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
     )
 
     sp_raw = raw.get("storypipe") or {}
+    env_series_repo = os.getenv("PODCLIP_SERIES_REPO") or ""
     if sp_raw:
+        cfg.storypipe.series_repo = str(sp_raw.get("series_repo") or "")
         cfg.storypipe.sample_rate = int(sp_raw.get("sample_rate", cfg.storypipe.sample_rate))
         cfg.storypipe.default_background = sp_raw.get("default_background", cfg.storypipe.default_background)
         cfg.storypipe.default_camera = sp_raw.get("default_camera", cfg.storypipe.default_camera)
@@ -281,6 +280,10 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
             cfg.storypipe.known_backgrounds = [str(x) for x in sp_raw["known_backgrounds"]]
         if sp_raw.get("known_props"):
             cfg.storypipe.known_props = [str(x) for x in sp_raw["known_props"]]
+        if sp_raw.get("known_rigs"):
+            cfg.storypipe.known_rigs = [str(x) for x in sp_raw["known_rigs"]]
+        if sp_raw.get("character_notes") and isinstance(sp_raw["character_notes"], dict):
+            cfg.storypipe.character_notes = dict(sp_raw["character_notes"])
         if sp_raw.get("allowed_performances"):
             cfg.storypipe.allowed_performances = [str(x) for x in sp_raw["allowed_performances"]]
         if "scene_context_enabled" in sp_raw:
@@ -326,5 +329,11 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
 
     wh_raw = raw.get("webhook") or {}
     cfg.webhook_url = os.getenv("WEBHOOK_URL") or wh_raw.get("url") or ""
+    if env_series_repo:
+        cfg.storypipe.series_repo = env_series_repo
+    if cfg.storypipe.series_repo:
+        from .series_repo import apply_series_repo
+        apply_series_repo(cfg)
+
     cfg.cache_dir = os.getenv("PODCLIP_CACHE_DIR") or raw.get("cache_dir") or ""
     return cfg

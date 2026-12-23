@@ -12,6 +12,7 @@ from .exporters import get_exporter
 from .ingest import EpisodeStateStore, fetch_rss_episodes
 from .manifest import ClipManifest, apply_review_csv, export_review_csv
 from .pipeline import analyze_episode, enrich_clips_scene_context
+from .series_repo import apply_series_repo
 from .transcribe import TranscriptSegment
 from .manifest import WordTiming
 from .sheets import pull_approvals_from_sheet, push_manifest_to_sheet
@@ -33,6 +34,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         cfg.storypipe.scene_context_enabled = False
     if getattr(args, "scene_context_top_n", None) is not None:
         cfg.storypipe.scene_context_top_n = int(args.scene_context_top_n)
+    if getattr(args, "series_repo", None):
+        apply_series_repo(cfg, args.series_repo)
 
     overrides = parse_cast_overrides(args.cast_override)
 
@@ -89,6 +92,8 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
         cfg.cache_dir = args.cache_dir
     if args.no_prefilter:
         cfg.prefilter.enabled = False
+    if getattr(args, "series_repo", None):
+        apply_series_repo(cfg, args.series_repo)
 
     overrides = parse_cast_overrides(args.cast_override)
     rss_url = args.rss or cfg.rss_url
@@ -151,6 +156,8 @@ def _cmd_enrich_scenes(args: argparse.Namespace) -> int:
         for s in raw_segs
     ]
     clip_ids = [c.strip() for c in args.clip_ids.split(",") if c.strip()] if args.clip_ids else None
+    if getattr(args, "series_repo", None):
+        apply_series_repo(cfg, args.series_repo)
     count = enrich_clips_scene_context(
         manifest.clips,
         segments,
@@ -167,6 +174,8 @@ def _cmd_enrich_scenes(args: argparse.Namespace) -> int:
 
 def _cmd_export(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
+    if getattr(args, "series_repo", None):
+        apply_series_repo(cfg, args.series_repo)
     manifest = ClipManifest.load(args.manifest)
     exporter = get_exporter(args.mode)
 
@@ -316,6 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--no-prefilter", action="store_true", help="Disable local audio energy pre-filter")
     p_an.add_argument("--no-scene-context", action="store_true", help="Disable GM scene-context extraction for StoryPipe")
     p_an.add_argument("--scene-context-top-n", type=int, default=None, help="Number of top clips to enrich with GM scene context")
+    p_an.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
     p_an.set_defaults(func=_cmd_analyze)
 
     # backfill
@@ -336,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bf.add_argument("--force", action="store_true", help="Re-process already seen GUIDs")
     p_bf.add_argument("--backend", default=None, help="Transcription backend")
     p_bf.add_argument("--no-prefilter", action="store_true", help="Disable audio energy pre-filter")
+    p_bf.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
     p_bf.set_defaults(func=_cmd_backfill)
 
 
@@ -348,6 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_es.add_argument("--top-n", type=int, default=3, help="Enrich Top-N highest-scoring clips if --clip-ids omitted")
     p_es.add_argument("--model", default=None, help="Override LLM model")
     p_es.add_argument("--overwrite", action="store_true", help="Re-extract scene_context even if already present")
+    p_es.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
     p_es.set_defaults(func=_cmd_enrich_scenes)
 
     # export
@@ -365,6 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable active-speaker 9:16 cropping and use static center crop",
     )
+    p_ex.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
     p_ex.add_argument("--webhook-url", default=None, help="Optional n8n/Metricool webhook URL")
     p_ex.set_defaults(func=_cmd_export)
 

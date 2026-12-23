@@ -173,6 +173,60 @@ def build_fallback_scene_context(
     )
 
 
+
+def _format_character_profiles(character_profiles: dict[str, Any] | None) -> str:
+    """Format series-repo character profiles (species, rig, appearance, traits, outfits) for LLM prompts."""
+    if not character_profiles:
+        return ""
+    lines: list[str] = []
+    for name, info in character_profiles.items():
+        if isinstance(info, str):
+            lines.append(f"- {name}: {info}")
+            continue
+        if not isinstance(info, dict):
+            continue
+        parts: list[str] = []
+        if info.get("species"):
+            parts.append(f"species={info['species']}")
+        if info.get("rig"):
+            parts.append(f"rig={info['rig']}")
+        if info.get("appearance"):
+            parts.append(f"appearance={info['appearance']}")
+        elif info.get("description"):
+            parts.append(f"description={info['description']}")
+        if info.get("traits"):
+            parts.append(f"traits={info['traits']}")
+        outfits = info.get("outfits") or []
+        if outfits:
+            parts.append(f"outfits={', '.join(str(o) for o in outfits[:8])}")
+        aliases = info.get("aliases") or []
+        if aliases:
+            parts.append(f"aliases={', '.join(str(a) for a in aliases[:5])}")
+        lines.append(f"- {name}: " + ("; ".join(parts) if parts else "(registered character)"))
+    return "\n".join(lines)
+
+
+def _lookup_character_profile(
+    name: str,
+    character_profiles: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not character_profiles or not name:
+        return None
+    key = name.strip().lower()
+    for pname, info in character_profiles.items():
+        if not isinstance(info, dict):
+            continue
+        if pname.strip().lower() == key:
+            return info
+        cid = str(info.get("character_id") or "").strip().lower()
+        if cid and cid == key:
+            return info
+        for alias in info.get("aliases") or []:
+            if str(alias).strip().lower() == key:
+                return info
+    return None
+
+
 def parse_scene_context_response(
     parsed: dict[str, Any],
     clip: ClipCandidate,
@@ -180,6 +234,7 @@ def parse_scene_context_response(
     known_backgrounds: list[str] | None = None,
     known_props: list[str] | None = None,
     allowed_performances: list[str] | None = None,
+    character_profiles: dict[str, Any] | None = None,
     default_background: str = "tavern_main",
     source_window: list[float] | None = None,
 ) -> SceneContext:
@@ -205,12 +260,18 @@ def parse_scene_context_response(
         if not name or name.lower() in seen_chars:
             continue
         seen_chars.add(name.lower())
+        prof = _lookup_character_profile(name, character_profiles)
+        canon_species = (str(prof.get("species") or "").strip() if prof else "")
+        canon_rig = (str(prof.get("rig") or "").strip() if prof else "")
+        raw_rig_hint = str(ch.get("rig_hint") or "").strip()
+        resolved_rig = slugify_id(canon_rig or raw_rig_hint) if (canon_rig or raw_rig_hint) else ""
+        resolved_species = canon_species or (str(ch.get("species") or "human").strip() or "human")
         characters.append(
             SceneCharacter(
                 name=name,
                 role=str(ch.get("role") or "").strip(),
-                rig_hint=slugify_id(str(ch.get("rig_hint")).strip()) if ch.get("rig_hint") else "",
-                species=str(ch.get("species") or "human").strip() or "human",
+                rig_hint=resolved_rig,
+                species=resolved_species,
                 state=str(ch.get("state") or "").strip(),
                 costume_override=str(ch.get("costume_override") or "").strip(),
                 staging=str(ch.get("staging") or "").strip(),
@@ -399,6 +460,7 @@ class LLMClient:
         known_roles: list[str],
         speaker_hints: dict[str, Any] | None = None,
         campaign_id: str | None = None,
+        character_profiles: dict[str, Any] | None = None,
     ) -> dict[str, str]:
         """Stage 2 (roleplay mode): Tag each segment with its active spoken character (or NPC:<Name>, Erzähler, OOC).
 
@@ -425,8 +487,15 @@ class LLMClient:
                 for s in ch.segments
             )
             camp_line = f"Aktive Kampagne: {campaign_id}\n" if campaign_id else ""
+            char_bible_block = _format_character_profiles(character_profiles)
+            char_bible_line = (
+                f"Serien-Charakter-Bibel (Single Source of Truth):\n{char_bible_block}\n"
+                if char_bible_block
+                else ""
+            )
             user_prompt = (
                 f"{camp_line}"
+                f"{char_bible_line}"
                 f"Bekannte Hauptcharaktere/Rollen: {', '.join(known_roles)}.\n"
                 f"Echte Sprecher & Standard-Charakter-Hinweise (Voice-DB/Cast): {json.dumps(speaker_hints or {}, ensure_ascii=False)}.\n"
                 "Tagge jede segment_id mit dem tatsächlich gesprochenen Charakter in dieser Zeile "
@@ -680,6 +749,7 @@ class LLMClient:
         known_backgrounds: list[str] | None = None,
         known_props: list[str] | None = None,
         allowed_performances: list[str] | None = None,
+        character_profiles: dict[str, Any] | None = None,
         lookback_seconds: float = 300.0,
         lookahead_seconds: float = 30.0,
         episode_title: str = "",
@@ -741,6 +811,13 @@ class LLMClient:
             if known_props
             else "Erfinde für jedes visuell wichtige Objekt/Prop einen klaren snake_case-Slug (z.B. lipstick, wooden_club, tattered_cloak)."
         )
+        char_bible_text = _format_character_profiles(character_profiles)
+        char_bible_hint = (
+            "=== SERIES CHARACTER BIBLE (Single Source of Truth — Spezies, Aussehen & Rigs ZWINGEND einhalten!) ===\n"
+            f"{char_bible_text}\n"
+            if char_bible_text
+            else ""
+        )
 
         system_prompt = (
             "Du bist ein erfahrener Storyboard- & Animation-Director für animierte Tabletop-/Podcast-Shorts (StoryPipe v3). "
@@ -754,8 +831,9 @@ class LLMClient:
             "2. 'background_prompt' soll eine präzise, bildhafte englische Beschreibung für einen 2D-Cartoon-Hintergrund sein "
             "(Setting, Terrain/Architektur, Licht, Wetter/Tageszeit, Stimmung, Kamera-Framing).\n"
             "3. 'direction' soll eine konkrete Regieanweisung für StoryPipe sein (Wer steht wo, was passiert visuell, Timing der Gags/Aktionen).\n"
-            "4. 'characters_in_scene' listet ALLE anwesenden Figuren (Spielercharaktere, Erzähler/GM falls im Bild, sowie nicht-sprechende Gegner/NPCs/Kreaturen) "
-            "inkl. körperlichem Zustand, etwaigen Kostüm-Overrides und Staging.\n"
+            "4. 'characters_in_scene' listet ALLE anwesenden Figuren (Spielercharaktere, Erzähler/GM nur falls wirklich im Bild, sowie nicht-sprechende Gegner/NPCs/Kreaturen) "
+            "inkl. körperlichem Zustand, etwaigen Kostüm-Overrides und Staging. "
+            "Übernimm Spezies, Körperform und Aussehen ZWINGEND exakt aus der SERIES CHARACTER BIBLE (falls vorhanden) — erfinde niemals abweichende Spezies wie 'human' oder 'goblin' für registrierte Figuren!\n"
             "5. 'props_needed' listet alle Objekte/Props, die im Bild vorkommen müssen (z.B. Lippenstift, Keule, Waffen, Fackel, Monster).\n"
             "6. 'visual_beats' listet 3-7 konkrete visuelle Aktionen/Gags/Reaktionen mit StoryPipe-kind "
             "(camera|effect|expression|gesture|look|movement|other|pose|prop|sound|static).\n"
@@ -770,7 +848,8 @@ class LLMClient:
             f"Clip-ID: {clip.clip_id} | Titel: {clip.title}\n"
             f"Clip-Grund: {clip.reason}\n"
             f"{bg_hint}\n"
-            f"{prop_hint}\n\n"
+            f"{prop_hint}\n"
+            f"{char_bible_hint}\n"
             "Gib JSON in genau diesem Format zurück:\n"
             "{\n"
             '  "background_id": "snake_case_slug",\n'
@@ -782,9 +861,9 @@ class LLMClient:
             '  "gm_context_excerpt": "Kurze Zusammenfassung der entscheidenden GM-/Kontext-Hinweise aus dem Vorlauf",\n'
             '  "characters_in_scene": [\n'
             "    {\n"
-            '      "name": "Faruk",\n'
+            '      "name": "CharacterName",\n'
             '      "role": "player_character",\n'
-            '      "species": "human",\n'
+            '      "species": "from_character_bible",\n'
             '      "state": "physical/emotional state from context",\n'
             '      "costume_override": "optional wardrobe/outfit override or empty string",\n'
             '      "staging": "where they stand and what they do visually"\n'
@@ -831,6 +910,7 @@ class LLMClient:
             known_backgrounds=known_backgrounds,
             known_props=known_props,
             allowed_performances=perf_vocab,
+            character_profiles=character_profiles,
             default_background=default_background,
             source_window=source_window,
         )

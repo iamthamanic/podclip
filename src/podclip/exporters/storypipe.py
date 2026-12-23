@@ -19,6 +19,7 @@ from ..config import DEFAULT_STORYPIPE_PERFORMANCES, PodclipConfig
 from ..ingest import slugify_id
 from ..llm import STORYPIPE_ACTION_KINDS, STORYPIPE_DELIVERY_STYLES
 from ..manifest import ClipCandidate, ClipLine, ClipManifest, SceneContext
+from ..series_repo import apply_series_repo
 from .base import ExportResult, Exporter
 
 DEFAULT_ACTOR_SLOTS: list[tuple[str, list[float]]] = [
@@ -85,6 +86,18 @@ def _bcp47(lang: str) -> str:
     return low
 
 
+def _lookup_role_rig(role: str, role_rigs: dict[str, dict[str, str]]) -> dict[str, str] | None:
+    if not role or not role_rigs:
+        return None
+    if role in role_rigs:
+        return role_rigs[role]
+    low = role.strip().lower()
+    for k, v in role_rigs.items():
+        if k.strip().lower() == low:
+            return v
+    return None
+
+
 def _action_id(raw: str, fallback_idx: int) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (raw or "").strip()).strip("_.-")
     if not cleaned or not cleaned[0].isalnum():
@@ -106,9 +119,10 @@ def _build_scene_brief(
     sp_cfg = config.storypipe
     known_bg_set = {slugify_id(b.lower()) for b in sp_cfg.known_backgrounds if b}
     known_prop_set = {slugify_id(p.lower()) for p in sp_cfg.known_props if p}
-    known_rig_roles = set(sp_cfg.role_rigs.keys())
+    known_rig_set = {slugify_id(r.lower()) for r in sp_cfg.known_rigs if r}
+    known_rig_roles_lower = {k.strip().lower() for k in sp_cfg.role_rigs.keys()}
 
-    bg_exists = sc.background_exists_in_library if sc is not None else (bg_id in known_bg_set)
+    bg_exists = (bg_id in known_bg_set) or (sc.background_exists_in_library if sc is not None else False)
     bg_prompt = sc.background_prompt if sc is not None else ""
 
     speaking_roles = set(cast.keys())
@@ -119,9 +133,15 @@ def _build_scene_brief(
     if sc and sc.characters_in_scene:
         for ch in sc.characters_in_scene:
             ch_dict = asdict(ch)
+            rig_cfg = _lookup_role_rig(ch.name, sp_cfg.role_rigs)
+            if rig_cfg:
+                if rig_cfg.get("species"):
+                    ch_dict["species"] = rig_cfg["species"]
+                if rig_cfg.get("rig") and not ch_dict.get("rig_hint"):
+                    ch_dict["rig_hint"] = slugify_id(rig_cfg["rig"])
             is_speaking = ch.name in speaking_roles
             ch_dict["speaking_in_clip"] = is_speaking
-            ch_dict["rig_configured"] = ch.name in known_rig_roles
+            ch_dict["rig_configured"] = ch.name.strip().lower() in known_rig_roles_lower
             characters_and_states.append(ch_dict)
             if ch.costume_override:
                 costume_overrides.append(
@@ -153,7 +173,7 @@ def _build_scene_brief(
                     "costume_override": "",
                     "staging": "",
                     "speaking_in_clip": True,
-                    "rig_configured": role in known_rig_roles,
+                    "rig_configured": role.strip().lower() in known_rig_roles_lower,
                 }
             )
 
@@ -187,21 +207,29 @@ def _build_scene_brief(
                     }
                 )
 
-    rigs_checklist = [
-        {
+    rigs_checklist = []
+    for role, cinfo in cast.items():
+        rig_id = slugify_id(cinfo["rig"].lower())
+        rig_exists = rig_id in known_rig_set
+        rig_cfg = _lookup_role_rig(role, sp_cfg.role_rigs) or {}
+        entry: dict[str, Any] = {
             "character": role,
             "rig": cinfo["rig"],
             "species": cinfo["species"],
-            "configured_in_podclip": role in known_rig_roles,
+            "configured_in_podclip": role.strip().lower() in known_rig_roles_lower,
+            "exists_in_library": rig_exists,
+            "action_needed": "reuse_existing" if rig_exists else "generate_new",
         }
-        for role, cinfo in cast.items()
-    ]
+        if rig_cfg.get("voice_profile"):
+            entry["series_voice_profile"] = rig_cfg["voice_profile"]
+        rigs_checklist.append(entry)
 
     return {
         "schema_version": "1.0",
         "kind": "podclip.storypipe_scene_brief",
         "episode_id": manifest.source.episode_id,
         "clip_id": clip.clip_id,
+        "series_repo": sp_cfg.series_repo,
         "title": clip.title,
         "score": clip.score,
         "summary": sc.summary if sc else (clip.reason or clip.title),
@@ -253,8 +281,11 @@ class StoryPipeExporter(Exporter):
         clip_ids: list[str] | None = None,
         only_approved: bool = False,
         max_clips: int = 0,
+        series_repo: str | Path | None = None,
         **kwargs: Any,
     ) -> ExportResult:
+        if series_repo:
+            apply_series_repo(config, series_repo)
         if media_path is None or not Path(media_path).is_file():
             raise FileNotFoundError(
                 "StoryPipe export requires a local source audio/video file (--media) to slice per-line WAV takes."
@@ -357,7 +388,7 @@ class StoryPipeExporter(Exporter):
             if character not in cast:
                 char_order.append(character)
                 scene_ch = scene_char_by_name.get(character.lower())
-                rig_cfg = sp_cfg.role_rigs.get(character) or {
+                rig_cfg = _lookup_role_rig(character, sp_cfg.role_rigs) or {
                     "rig": (scene_ch.rig_hint if scene_ch and scene_ch.rig_hint else slugify_id(f"{char_slug}_rig")),
                     "species": (scene_ch.species if scene_ch and scene_ch.species else "human"),
                 }
@@ -614,6 +645,7 @@ class StoryPipeExporter(Exporter):
             "reason": clip.reason,
             "has_cold_open": clip.cold_open is not None,
             "has_scene_context": sc is not None,
+            "series_repo": sp_cfg.series_repo,
             "background_id": bg_id,
             "cast_map": manifest.cast_map,
             "line_provenance": line_provenance,

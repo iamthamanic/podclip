@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .config import PodclipConfig, PodcastMode
 from .ingest import prepare_media
+from .agent_handoff import AgentTasksPendingError
 from .llm import LLMClient, build_fallback_scene_context
 from .manifest import ClipCandidate, ClipManifest, UnknownSpeaker
 from .prefilter import EnergyWindow, detect_energy_windows
@@ -36,9 +37,12 @@ def analyze_episode(
     published_at: str | None = None,
     unknown_samples_dir: str | Path | None = None,
     series_repo: str | Path | None = None,
+    agent_dir: str | Path | None = None,
 ) -> ClipManifest:
     """Run the full analysis pipeline on a single podcast/video source and return a ClipManifest."""
     apply_series_repo(config, series_repo)
+    if agent_dir is not None:
+        config.llm.agent_dir = str(agent_dir)
     tr_backend = backend or get_transcription_backend(
         backend=config.transcribe.backend,
         model=config.transcribe.model,
@@ -231,10 +235,31 @@ def enrich_clips_scene_context(
         targets = sorted(clips, key=lambda c: c.score, reverse=True)[:limit]
 
     llm = llm_client or LLMClient(config.llm)
+    pending_targets = [c for c in targets if c.scene_context is None or overwrite]
+    if not pending_targets:
+        return 0
+
+    if llm._is_agent_mode():
+        batch_results = llm.extract_scene_contexts_batch(
+            pending_targets,
+            full_segments,
+            roles=roles,
+            speaker_info=speaker_info,
+            known_backgrounds=sp_cfg.known_backgrounds or None,
+            known_props=sp_cfg.known_props or None,
+            allowed_performances=sp_cfg.allowed_performances or None,
+            character_profiles=sp_cfg.character_notes or None,
+            lookback_seconds=sp_cfg.scene_context_lookback_seconds,
+            lookahead_seconds=sp_cfg.scene_context_lookahead_seconds,
+            episode_title=episode_title,
+            default_background=sp_cfg.default_background,
+        )
+        for clip in pending_targets:
+            clip.scene_context = batch_results[clip.clip_id]
+        return len(pending_targets)
+
     enriched = 0
-    for clip in targets:
-        if clip.scene_context is not None and not overwrite:
-            continue
+    for clip in pending_targets:
         try:
             clip.scene_context = llm.extract_scene_context(
                 clip,
@@ -250,6 +275,8 @@ def enrich_clips_scene_context(
                 episode_title=episode_title,
                 default_background=sp_cfg.default_background,
             )
+        except AgentTasksPendingError:
+            raise
         except Exception:
             clip.scene_context = build_fallback_scene_context(
                 clip,

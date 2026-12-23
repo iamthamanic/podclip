@@ -170,6 +170,44 @@ podclip analyze \
   --out ./manifests/special.json
 ```
 
+### Series & Character Bible Repository (`--series-repo`)
+
+For recurring fiction or roleplay shows, pass `--series-repo <path>` (or set `PODCLIP_SERIES_REPO`) to load your show's character bible, species/appearance notes, aliases, outfits, and existing asset library (rigs, backgrounds, props) directly from a local repository. Podclip injects this canon into LLM prompts, normalizes model output against your registered cast, and marks already-existing library assets for reuse.
+
+---
+
+## LLM Execution Modes (`api` | `agent` | `cli`)
+
+Podclip supports three ways to run LLM steps (clip scoring, role tagging, and scene-context extraction) via `--llm-mode` or `PODCLIP_LLM_MODE`:
+
+### 1. `api` (Default)
+Calls any OpenAI-compatible endpoint (Ollama Cloud, Gemini OpenAI endpoint, OpenAI, local Ollama) or native Gemini API using `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`.
+
+### 2. `cli` (Local CLI Subprocess — No API Key Required)
+Delegates LLM calls to a locally installed CLI tool such as the Gemini CLI. Supports `{model}` and `{prompt_file}` placeholders (when `{prompt_file}` is omitted, prompts are passed via `stdin`):
+
+```bash
+podclip analyze \
+  --input ./episode_012.mp3 \
+  --llm-mode cli \
+  --llm-cli-cmd "gemini -m {model}" \
+  --model gemini-2.5-flash \
+  --out ./manifests/ep012.json
+```
+
+Or configure via environment variables: `PODCLIP_LLM_MODE=cli` and `PODCLIP_LLM_CLI_CMD="gemini -m {model}"`.
+
+### 3. `agent` (IDE Agent Handoff — No API Key Required)
+Designed for IDE and coding agents (such as **Antigravity**, **Cursor**, or **Claude Code**) using your existing agent subscription:
+
+1. Run `podclip analyze`, `podclip backfill`, or `podclip enrich-scenes` with `--llm-mode agent` (and optional `--agent-dir ./agent_tasks`).
+2. Podclip runs all deterministic steps locally (ingest, pre-filter, Whisper transcription, Voice-DB matching), writes all pending LLM prompt files to `<agent_dir>/prompts/<task_id>.json` plus `AGENT_INSTRUCTIONS.md`, and exits cleanly with status code `2`.
+3. Your IDE agent reads the prompts, writes valid JSON answers into `<agent_dir>/responses/<task_id>.json`, and can validate them with:
+   ```bash
+   podclip agent-status ./agent_tasks
+   ```
+4. Re-run the exact same `podclip` command — Podclip loads the completed responses, enforces series-repo canon, and finishes `clip_manifest.json`.
+
 ---
 
 ## Automate New Episodes with GitHub Actions + n8n
@@ -255,6 +293,8 @@ Everything in Podclip flows through `clip_manifest.json`, making it easy to insp
 | --- | --- |
 | `podclip analyze` | Analyze a single audio/video file, URL, or RSS episode into `clip_manifest.json` |
 | `podclip backfill` | Batch-process an RSS feed locally with GUID deduplication and optional audio cache |
+| `podclip enrich-scenes` | Extract visual scene context into `clip_manifest.json` from a full transcript |
+| `podclip agent-status` | Inspect pending, completed, and invalid JSON tasks in an `--llm-mode agent` directory |
 | `podclip voice enroll` | Enroll a real speaker into the lightweight Voice-DB (~2 KB JSON embedding) |
 | `podclip voice bind` | Map an enrolled speaker to a character for a specific campaign or season |
 | `podclip voice list` | List all enrolled speakers and their campaign bindings |

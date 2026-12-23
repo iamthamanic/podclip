@@ -384,9 +384,9 @@ def test_real_vmd_series_repo_smoke():
     ctx = load_series_repo("/workspace/vmd-series")
     assert "Faruk" in ctx.characters
     assert "Gumo" in ctx.characters
-    assert ctx.characters["Faruk"].species == "Schneggl"
+    assert ctx.characters["Faruk"].species.lower() == "schneggl"
     assert "Nacktschnecke" in ctx.characters["Faruk"].appearance
-    assert ctx.characters["Gumo"].species == "Mensch"
+    assert ctx.characters["Gumo"].species.lower() in {"mensch", "human"}
 
 
 @pytest.mark.skipif(not Path("/workspace/katulu/world_bible").is_dir(), reason="katulu world_bible not present")

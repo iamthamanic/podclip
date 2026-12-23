@@ -40,11 +40,18 @@ class CampaignConfig:
     extra_roles: list[str] = field(default_factory=lambda: ["Erzähler", "OOC"])
 
 
+VALID_LLM_MODES = {"api", "agent", "cli"}
+
+
 @dataclass
 class LLMConfig:
+    mode: str = "api"  # api | agent | cli
     base_url: str = DEFAULT_LLM_BASE_URL
     api_key: str = ""
     model: str = DEFAULT_LLM_MODEL
+    cli_command: str = ""
+    cli_timeout_seconds: int = 180
+    agent_dir: str = ""
     chunk_max_chars: int = 9000
     chunk_overlap_segments: int = 6
     temperature: float = 0.2
@@ -229,10 +236,17 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
         )
 
     llm_raw = raw.get("llm") or {}
+    raw_llm_mode = (os.getenv("PODCLIP_LLM_MODE") or llm_raw.get("mode") or "api").strip().lower()
+    if raw_llm_mode not in VALID_LLM_MODES:
+        raise ValueError(f"Invalid LLM mode {raw_llm_mode!r}. Expected one of: {', '.join(sorted(VALID_LLM_MODES))}")
     cfg.llm = LLMConfig(
+        mode=raw_llm_mode,
         base_url=os.getenv("LLM_BASE_URL") or llm_raw.get("base_url") or DEFAULT_LLM_BASE_URL,
         api_key=os.getenv("LLM_API_KEY") or llm_raw.get("api_key") or "",
         model=os.getenv("LLM_MODEL") or llm_raw.get("model") or DEFAULT_LLM_MODEL,
+        cli_command=os.getenv("PODCLIP_LLM_CLI_CMD") or llm_raw.get("cli_command") or "",
+        cli_timeout_seconds=int(os.getenv("PODCLIP_LLM_CLI_TIMEOUT") or llm_raw.get("cli_timeout_seconds", 180)),
+        agent_dir=os.getenv("PODCLIP_AGENT_DIR") or llm_raw.get("agent_dir") or "",
         chunk_max_chars=int(llm_raw.get("chunk_max_chars", 9000)),
         chunk_overlap_segments=int(llm_raw.get("chunk_overlap_segments", 6)),
         temperature=float(llm_raw.get("temperature", 0.2)),

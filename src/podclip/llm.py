@@ -8,12 +8,22 @@ Supports:
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import subprocess
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
+from .agent_handoff import (
+    AgentTasksPendingError,
+    AgentTaskStore,
+    extract_json_payload,
+)
 from .config import DEFAULT_STORYPIPE_PERFORMANCES, LLMConfig
 from .ingest import slugify_id
 from .manifest import (
@@ -90,13 +100,41 @@ def chunk_transcript(
     return chunks
 
 
-def extract_json_payload(text: str) -> Any:
-    """Robustly extract JSON from an LLM response (handles markdown code fences)."""
-    cleaned = text.strip()
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned)
-    if fence_match:
-        cleaned = fence_match.group(1).strip()
-    return json.loads(cleaned)
+def build_cli_command(
+    cli_command: str,
+    *,
+    model: str = "",
+    prompt_file: str | None = None,
+) -> tuple[list[str], bool]:
+    """Build a safe subprocess argv list from a CLI command template (no shell=True).
+
+    Supports:
+    - Shorthand "gemini" -> ["gemini", "-m", model] (or ["gemini"] if model is empty)
+    - Placeholders {model} and {prompt_file} in command tokens.
+    Returns (argv, uses_prompt_file).
+    """
+    raw = (cli_command or "").strip()
+    if not raw:
+        raise ValueError(
+            "LLM cli mode requires a command via --llm-cli-cmd, PODCLIP_LLM_CLI_CMD, "
+            "or llm.cli_command (e.g. 'gemini -m {model}')."
+        )
+    if raw == "gemini":
+        argv = ["gemini", "-m", model] if model else ["gemini"]
+        return argv, False
+
+    tokens = shlex.split(raw)
+    uses_prompt_file = any("{prompt_file}" in tok for tok in tokens)
+    if uses_prompt_file and prompt_file is None:
+        raise ValueError("prompt_file path must be provided when {prompt_file} placeholder is used.")
+
+    argv: list[str] = []
+    for tok in tokens:
+        replaced = tok.replace("{model}", model)
+        if prompt_file is not None:
+            replaced = replaced.replace("{prompt_file}", prompt_file)
+        argv.append(replaced)
+    return argv, uses_prompt_file
 
 
 def parse_visual_cues(raw_cues: Any) -> list[VisualCue]:
@@ -266,10 +304,19 @@ def parse_scene_context_response(
         raw_rig_hint = str(ch.get("rig_hint") or "").strip()
         resolved_rig = slugify_id(canon_rig or raw_rig_hint) if (canon_rig or raw_rig_hint) else ""
         resolved_species = canon_species or (str(ch.get("species") or "human").strip() or "human")
+        raw_role = str(ch.get("role") or "").strip()
+        if prof is not None and raw_role.lower() in {"", "npc"}:
+            prof_role = str(prof.get("role") or "").strip()
+            if prof_role:
+                raw_role = prof_role
+            elif name.lower() in {"erzähler", "gm", "dm", "narrator"}:
+                raw_role = "gm"
+            else:
+                raw_role = "player_character"
         characters.append(
             SceneCharacter(
                 name=name,
-                role=str(ch.get("role") or "").strip(),
+                role=raw_role,
                 rig_hint=resolved_rig,
                 species=resolved_species,
                 state=str(ch.get("state") or "").strip(),
@@ -402,14 +449,148 @@ class LLMClient:
         self.config = config
         self._transport = transport
 
+    def _resolve_agent_dir(self) -> Path:
+        raw = (self.config.agent_dir or "").strip()
+        if raw:
+            return Path(raw)
+        return Path.cwd() / "agent_tasks"
+
+    def _is_agent_mode(self) -> bool:
+        return self._transport is None and (self.config.mode or "api").strip().lower() == "agent"
+
+    def _run_agent_batch(
+        self,
+        tasks: list[tuple[str, str, str, str, dict[str, Any] | None]],
+        *,
+        stage: str,
+    ) -> dict[str, Any]:
+        """Resolve a batch of (task_id, task_type, system_prompt, user_prompt, metadata) via AgentTaskStore.
+
+        Loads all already-completed valid responses; writes ALL missing/invalid prompts in one pass
+        and raises AgentTasksPendingError if any task is still awaiting a response.
+        """
+        store = AgentTaskStore(self._resolve_agent_dir())
+        loaded: dict[str, Any] = {}
+        pending: list[dict[str, Any]] = []
+
+        for task_id, task_type, system_prompt, user_prompt, metadata in tasks:
+            parsed, err = store.load_response(task_id)
+            if parsed is not None:
+                loaded[task_id] = parsed
+                continue
+            info = store.write_prompt(
+                task_id=task_id,
+                task_type=task_type,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                metadata=metadata,
+            )
+            if err:
+                info["error"] = err
+            pending.append(info)
+
+        if pending:
+            store.write_instructions(
+                pending,
+                completed_count=len(loaded),
+                stage=stage,
+            )
+            raise AgentTasksPendingError(
+                store.agent_dir,
+                pending,
+                completed_count=len(loaded),
+                stage=stage,
+            )
+        return loaded
+
     def complete(self, system_prompt: str, user_prompt: str) -> str:
         if self._transport is not None:
             return self._transport(system_prompt, user_prompt)
+
+        mode = (self.config.mode or "api").strip().lower()
+        if mode == "cli":
+            return self._complete_cli(system_prompt, user_prompt)
+        if mode == "agent":
+            raise RuntimeError(
+                "LLMClient.complete() cannot be called directly in agent mode; "
+                "use tag_roles(), score_clips(), or extract_scene_context()."
+            )
 
         base = self.config.base_url.rstrip("/")
         if "generativelanguage.googleapis.com" in base and "/openai" not in base:
             return self._complete_gemini_native(base, system_prompt, user_prompt)
         return self._complete_openai_compat(base, system_prompt, user_prompt)
+
+    def _complete_cli(self, system_prompt: str, user_prompt: str) -> str:
+        combined_prompt = (
+            "=== SYSTEM INSTRUCTIONS ===\n"
+            f"{system_prompt}\n\n"
+            "IMPORTANT: Respond with strictly valid JSON only. "
+            "Do not include explanations or text outside the JSON object.\n\n"
+            "=== USER PROMPT ===\n"
+            f"{user_prompt}\n"
+        )
+        tmp_path: str | None = None
+        try:
+            uses_file = "{prompt_file}" in (self.config.cli_command or "")
+            if uses_file:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    suffix=".txt",
+                    prefix="podclip_prompt_",
+                    encoding="utf-8",
+                    delete=False,
+                ) as tf:
+                    tf.write(combined_prompt)
+                    tmp_path = tf.name
+            argv, uses_prompt_file = build_cli_command(
+                self.config.cli_command,
+                model=self.config.model,
+                prompt_file=tmp_path,
+            )
+            timeout = int(self.config.cli_timeout_seconds or self.config.timeout_seconds or 180)
+            proc = subprocess.run(
+                argv,
+                input=None if uses_prompt_file else combined_prompt,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode != 0:
+                stderr_excerpt = (proc.stderr or "").strip()[:500]
+                raise RuntimeError(
+                    f"LLM CLI command failed (exit {proc.returncode}): {' '.join(argv)}"
+                    + (f" — {stderr_excerpt}" if stderr_excerpt else "")
+                )
+            return proc.stdout
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _complete_json(self, system_prompt: str, user_prompt: str) -> Any:
+        """Execute complete() and parse JSON, retrying once on transient JSON parse failure in cli mode."""
+        mode = (self.config.mode or "api").strip().lower()
+        max_attempts = 2 if (self._transport is None and mode == "cli") else 1
+        prompt = user_prompt
+        last_err: Exception | None = None
+        for attempt in range(max_attempts):
+            raw = self.complete(system_prompt, prompt)
+            try:
+                return extract_json_payload(raw)
+            except json.JSONDecodeError as exc:
+                last_err = exc
+                if attempt + 1 < max_attempts:
+                    prompt = (
+                        user_prompt
+                        + "\n\nPREVIOUS RESPONSE WAS NOT VALID JSON. "
+                        "Return ONLY a single valid JSON object with no extra text."
+                    )
+        assert last_err is not None
+        raise last_err
 
     def _complete_openai_compat(self, base: str, system_prompt: str, user_prompt: str) -> str:
         url = f"{base}/chat/completions"
@@ -481,6 +662,7 @@ class LLMClient:
             overlap_segments=self.config.chunk_overlap_segments,
         )
 
+        chunk_prompts: list[tuple[str, str, str, str, dict[str, Any] | None]] = []
         for ch in chunks:
             lines_text = "\n".join(
                 f"{s.segment_id} [{s.start:.2f}-{s.end:.2f}] ({self._format_speaker_label(s.speaker_id, speaker_hints)}): {s.text}"
@@ -503,9 +685,18 @@ class LLMClient:
                 'Gib JSON zurück im Format: {"roles": {"seg_0001": "Erzähler", ...}}\n\n'
                 f"Transkript:\n{lines_text}"
             )
-            raw = self.complete(system_prompt, user_prompt)
-            parsed = extract_json_payload(raw)
+            task_id = f"tag_chunk_{ch.chunk_index + 1:03d}"
+            chunk_prompts.append(
+                (task_id, "tag_roles", system_prompt, user_prompt, {"chunk_index": ch.chunk_index})
+            )
 
+        if self._is_agent_mode():
+            agent_results = self._run_agent_batch(chunk_prompts, stage="tag_roles")
+            parsed_chunks = [agent_results[t[0]] for t in chunk_prompts]
+        else:
+            parsed_chunks = [self._complete_json(t[2], t[3]) for t in chunk_prompts]
+
+        for parsed in parsed_chunks:
             # Accept {"roles": {...}}, {"characters": {...}}, or {"lines": {sid: {"character": ...}}}
             raw_map = parsed.get("roles") or parsed.get("characters") or parsed.get("lines") or {}
             for sid, val in raw_map.items():
@@ -633,6 +824,7 @@ class LLMClient:
                 is_cold_open=is_cold_open,
             )
 
+        chunk_prompts: list[tuple[str, str, str, str, dict[str, Any] | None]] = []
         for ch in chunks:
             transcript_block = "\n".join(
                 f"{s.segment_id} [{s.start:.2f}-{s.end:.2f}] "
@@ -668,9 +860,18 @@ class LLMClient:
                 "}\n\n"
                 f"Transkript:\n{transcript_block}"
             )
+            task_id = f"score_chunk_{ch.chunk_index + 1:03d}"
+            chunk_prompts.append(
+                (task_id, "score_clips", system_prompt, user_prompt, {"chunk_index": ch.chunk_index})
+            )
 
-            raw = self.complete(system_prompt, user_prompt)
-            parsed = extract_json_payload(raw)
+        if self._is_agent_mode():
+            agent_results = self._run_agent_batch(chunk_prompts, stage="score_clips")
+            parsed_chunks = [agent_results[t[0]] for t in chunk_prompts]
+        else:
+            parsed_chunks = [self._complete_json(t[2], t[3]) for t in chunk_prompts]
+
+        for parsed in parsed_chunks:
 
             for raw_clip in parsed.get("clips") or []:
                 seg_ids = [str(sid) for sid in (raw_clip.get("segment_ids") or []) if str(sid) in seg_by_id]
@@ -739,37 +940,29 @@ class LLMClient:
         return all_candidates
 
 
-    def extract_scene_context(
+    def _build_scene_context_prompts(
         self,
         clip: ClipCandidate,
         full_segments: list[TranscriptSegment],
         *,
-        roles: dict[str, str] | None = None,
-        speaker_info: dict[str, dict[str, str]] | None = None,
-        known_backgrounds: list[str] | None = None,
-        known_props: list[str] | None = None,
-        allowed_performances: list[str] | None = None,
-        character_profiles: dict[str, Any] | None = None,
-        lookback_seconds: float = 300.0,
-        lookahead_seconds: float = 30.0,
-        episode_title: str = "",
-        default_background: str = "tavern_main",
-    ) -> SceneContext:
-        """Extract rich visual scene context (setting, staging, props, character states, performances)
-        from the surrounding episode transcript—especially GM/narrator environmental descriptions."""
+        roles_map: dict[str, str],
+        info_map: dict[str, dict[str, str]],
+        known_backgrounds: list[str] | None,
+        known_props: list[str] | None,
+        perf_vocab: list[str],
+        character_profiles: dict[str, Any] | None,
+        lookback_seconds: float,
+        lookahead_seconds: float,
+        episode_title: str,
+        default_background: str,
+    ) -> tuple[str, str, list[float]]:
         all_clip_lines = clip.ordered_lines()
-        if not all_clip_lines:
-            return build_fallback_scene_context(clip, default_background=default_background)
-
         main_lines = clip.lines or all_clip_lines
         clip_start = min(ln.start for ln in main_lines)
         clip_end = max(ln.end for ln in main_lines)
         win_start = max(0.0, clip_start - max(0.0, float(lookback_seconds)))
         win_end = clip_end + max(0.0, float(lookahead_seconds))
         source_window = [round(win_start, 2), round(win_end, 2)]
-
-        roles_map = roles or {}
-        info_map = speaker_info or {}
 
         pre_segs = [s for s in full_segments if s.end >= win_start and s.start < clip_start]
         post_segs = [s for s in full_segments if s.start > clip_end and s.start <= win_end]
@@ -799,7 +992,6 @@ class LLMClient:
             for ln in all_clip_lines
         ]
 
-        perf_vocab = list(allowed_performances or DEFAULT_STORYPIPE_PERFORMANCES)
         bg_hint = (
             f"Bekannte StoryPipe-Hintergründe (nur wiederverwenden, wenn der Ort wirklich passt): "
             f"{json.dumps(known_backgrounds, ensure_ascii=False)}"
@@ -902,8 +1094,54 @@ class LLMClient:
             )
         )
 
-        raw = self.complete(system_prompt, user_prompt)
-        parsed = extract_json_payload(raw)
+        return system_prompt, user_prompt, source_window
+
+    def extract_scene_context(
+        self,
+        clip: ClipCandidate,
+        full_segments: list[TranscriptSegment],
+        *,
+        roles: dict[str, str] | None = None,
+        speaker_info: dict[str, dict[str, str]] | None = None,
+        known_backgrounds: list[str] | None = None,
+        known_props: list[str] | None = None,
+        allowed_performances: list[str] | None = None,
+        character_profiles: dict[str, Any] | None = None,
+        lookback_seconds: float = 300.0,
+        lookahead_seconds: float = 30.0,
+        episode_title: str = "",
+        default_background: str = "tavern_main",
+    ) -> SceneContext:
+        """Extract rich visual scene context (setting, staging, props, character states, performances)
+        from the surrounding episode transcript—especially GM/narrator environmental descriptions."""
+        all_clip_lines = clip.ordered_lines()
+        if not all_clip_lines:
+            return build_fallback_scene_context(clip, default_background=default_background)
+
+        perf_vocab = list(allowed_performances or DEFAULT_STORYPIPE_PERFORMANCES)
+        system_prompt, user_prompt, source_window = self._build_scene_context_prompts(
+            clip,
+            full_segments,
+            roles_map=roles or {},
+            info_map=speaker_info or {},
+            known_backgrounds=known_backgrounds,
+            known_props=known_props,
+            perf_vocab=perf_vocab,
+            character_profiles=character_profiles,
+            lookback_seconds=lookback_seconds,
+            lookahead_seconds=lookahead_seconds,
+            episode_title=episode_title,
+            default_background=default_background,
+        )
+        if self._is_agent_mode():
+            task_id = f"scene_{slugify_id(clip.clip_id)}"
+            agent_results = self._run_agent_batch(
+                [(task_id, "extract_scene_context", system_prompt, user_prompt, {"clip_id": clip.clip_id})],
+                stage="extract_scene_context",
+            )
+            parsed = agent_results[task_id]
+        else:
+            parsed = self._complete_json(system_prompt, user_prompt)
         return parse_scene_context_response(
             parsed,
             clip,
@@ -914,3 +1152,90 @@ class LLMClient:
             default_background=default_background,
             source_window=source_window,
         )
+
+    def extract_scene_contexts_batch(
+        self,
+        clips: list[ClipCandidate],
+        full_segments: list[TranscriptSegment],
+        *,
+        roles: dict[str, str] | None = None,
+        speaker_info: dict[str, dict[str, str]] | None = None,
+        known_backgrounds: list[str] | None = None,
+        known_props: list[str] | None = None,
+        allowed_performances: list[str] | None = None,
+        character_profiles: dict[str, Any] | None = None,
+        lookback_seconds: float = 300.0,
+        lookahead_seconds: float = 30.0,
+        episode_title: str = "",
+        default_background: str = "tavern_main",
+    ) -> dict[str, SceneContext]:
+        """Batch-extract SceneContext for multiple clips (writes all missing prompts at once in agent mode)."""
+        if not self._is_agent_mode():
+            out: dict[str, SceneContext] = {}
+            for clip in clips:
+                out[clip.clip_id] = self.extract_scene_context(
+                    clip,
+                    full_segments,
+                    roles=roles,
+                    speaker_info=speaker_info,
+                    known_backgrounds=known_backgrounds,
+                    known_props=known_props,
+                    allowed_performances=allowed_performances,
+                    character_profiles=character_profiles,
+                    lookback_seconds=lookback_seconds,
+                    lookahead_seconds=lookahead_seconds,
+                    episode_title=episode_title,
+                    default_background=default_background,
+                )
+            return out
+
+        # Build prompts for all clips first so agent mode writes all missing prompts in one batch
+        results: dict[str, SceneContext] = {}
+        batch_specs: list[tuple[ClipCandidate, str, list[float], list[str]]] = []
+        agent_tasks: list[tuple[str, str, str, str, dict[str, Any] | None]] = []
+
+        perf_vocab = list(allowed_performances or DEFAULT_STORYPIPE_PERFORMANCES)
+        roles_map = roles or {}
+        info_map = speaker_info or {}
+
+        for clip in clips:
+            all_clip_lines = clip.ordered_lines()
+            if not all_clip_lines:
+                results[clip.clip_id] = build_fallback_scene_context(
+                    clip, default_background=default_background
+                )
+                continue
+            sys_p, usr_p, src_win = self._build_scene_context_prompts(
+                clip,
+                full_segments,
+                roles_map=roles_map,
+                info_map=info_map,
+                known_backgrounds=known_backgrounds,
+                known_props=known_props,
+                perf_vocab=perf_vocab,
+                character_profiles=character_profiles,
+                lookback_seconds=lookback_seconds,
+                lookahead_seconds=lookahead_seconds,
+                episode_title=episode_title,
+                default_background=default_background,
+            )
+            task_id = f"scene_{slugify_id(clip.clip_id)}"
+            batch_specs.append((clip, task_id, src_win, perf_vocab))
+            agent_tasks.append(
+                (task_id, "extract_scene_context", sys_p, usr_p, {"clip_id": clip.clip_id})
+            )
+
+        if agent_tasks:
+            agent_results = self._run_agent_batch(agent_tasks, stage="extract_scene_context")
+            for clip, task_id, src_win, p_vocab in batch_specs:
+                results[clip.clip_id] = parse_scene_context_response(
+                    agent_results[task_id],
+                    clip,
+                    known_backgrounds=known_backgrounds,
+                    known_props=known_props,
+                    allowed_performances=p_vocab,
+                    character_profiles=character_profiles,
+                    default_background=default_background,
+                    source_window=src_win,
+                )
+        return results

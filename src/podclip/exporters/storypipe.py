@@ -105,6 +105,41 @@ def _action_id(raw: str, fallback_idx: int) -> str:
     return cleaned[:96]
 
 
+def _collect_known_cast_names(config: PodclipConfig, manifest: ClipManifest | None = None) -> set[str]:
+    """Collect lowercase names & aliases of known player characters / series cast members."""
+    names: set[str] = set()
+    sp_cfg = config.storypipe
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip().lower()
+        if s and s != "ooc" and not s.startswith("npc:"):
+            names.add(s)
+
+    for k in sp_cfg.role_rigs.keys():
+        _add(k)
+    for cname, info in (sp_cfg.character_notes or {}).items():
+        if isinstance(info, dict) and str(info.get("role") or "").strip().lower() == "npc":
+            continue
+        _add(cname)
+        if isinstance(info, dict):
+            _add(info.get("name"))
+            _add(info.get("character_id"))
+            for alias in info.get("aliases") or []:
+                _add(alias)
+    for r in config.known_roles or []:
+        _add(r)
+    for camp in (config.campaigns or {}).values():
+        for ch_name in (camp.cast or {}).values():
+            _add(ch_name)
+        for r in camp.extra_roles or []:
+            _add(r)
+    if manifest and manifest.cast_map:
+        for meta in manifest.cast_map.values():
+            if isinstance(meta, dict):
+                _add(meta.get("character"))
+    return names
+
+
 def _build_scene_brief(
     *,
     manifest: ClipManifest,
@@ -121,6 +156,7 @@ def _build_scene_brief(
     known_prop_set = {slugify_id(p.lower()) for p in sp_cfg.known_props if p}
     known_rig_set = {slugify_id(r.lower()) for r in sp_cfg.known_rigs if r}
     known_rig_roles_lower = {k.strip().lower() for k in sp_cfg.role_rigs.keys()}
+    known_cast_names = _collect_known_cast_names(config, manifest)
 
     bg_exists = (bg_id in known_bg_set) or (sc.background_exists_in_library if sc is not None else False)
     bg_prompt = sc.background_prompt if sc is not None else ""
@@ -151,7 +187,11 @@ def _build_scene_brief(
                         "state": ch.state,
                     }
                 )
-            if not is_speaking:
+            is_known_cast = (
+                ch.name.strip().lower() in known_cast_names
+                or (ch.role or "").strip().lower() in {"player_character", "gm", "dm", "narrator", "erzähler"}
+            )
+            if not is_speaking and not is_known_cast:
                 non_speaking_npcs.append(
                     {
                         "name": ch.name,

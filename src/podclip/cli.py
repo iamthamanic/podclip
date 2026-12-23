@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .config import load_config, parse_cast_overrides
+from .agent_handoff import AgentTasksPendingError, AgentTaskStore, format_agent_status
+from .config import PodclipConfig, load_config, parse_cast_overrides
 from .exporters import get_exporter
 from .ingest import EpisodeStateStore, fetch_rss_episodes
 from .manifest import ClipManifest, apply_review_csv, export_review_csv
@@ -20,12 +21,48 @@ from .voices import VoiceDB
 from .webhook import notify_webhook
 
 
+def _apply_llm_cli_args(
+    cfg: PodclipConfig,
+    args: argparse.Namespace,
+    *,
+    default_agent_dir: Path | None = None,
+) -> None:
+    if getattr(args, "model", None):
+        cfg.llm.model = args.model
+    if getattr(args, "llm_mode", None):
+        cfg.llm.mode = args.llm_mode
+    if getattr(args, "llm_cli_cmd", None):
+        cfg.llm.cli_command = args.llm_cli_cmd
+    if getattr(args, "agent_dir", None):
+        cfg.llm.agent_dir = args.agent_dir
+    if cfg.llm.mode == "agent" and not cfg.llm.agent_dir and default_agent_dir is not None:
+        cfg.llm.agent_dir = str(default_agent_dir)
+
+
+def _add_llm_mode_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--llm-mode",
+        choices=["api", "agent", "cli"],
+        default=None,
+        help="LLM execution mode: 'api' (HTTP API), 'agent' (file handoff for IDE agents), or 'cli' (local CLI subprocess)",
+    )
+    parser.add_argument(
+        "--llm-cli-cmd",
+        default=None,
+        help="Command template for --llm-mode cli (supports {model} and {prompt_file}, e.g. 'gemini -m {model}')",
+    )
+    parser.add_argument(
+        "--agent-dir",
+        default=None,
+        help="Directory for --llm-mode agent prompt/response handoff files (defaults to <output_dir>/agent_tasks)",
+    )
+
+
 def _cmd_analyze(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.backend:
         cfg.transcribe.backend = args.backend
-    if args.model:
-        cfg.llm.model = args.model
+    _apply_llm_cli_args(cfg, args, default_agent_dir=Path(args.out).resolve().parent / "agent_tasks")
     if args.cache_dir:
         cfg.cache_dir = args.cache_dir
     if args.no_prefilter:
@@ -36,6 +73,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         cfg.storypipe.scene_context_top_n = int(args.scene_context_top_n)
     if getattr(args, "series_repo", None):
         apply_series_repo(cfg, args.series_repo)
+    _apply_llm_cli_args(cfg, args, default_agent_dir=Path(args.out_dir).resolve() / "agent_tasks")
 
     overrides = parse_cast_overrides(args.cast_override)
 
@@ -106,6 +144,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    base_agent_dir = Path(cfg.llm.agent_dir) if cfg.llm.agent_dir else (out_dir.resolve() / "agent_tasks")
     processed = 0
     for ep in episodes:
         if args.limit and processed >= args.limit:
@@ -124,6 +163,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             feed_url=rss_url,
             guid=ep.guid,
             published_at=ep.published_at,
+            agent_dir=(base_agent_dir / ep.episode_id) if cfg.llm.mode == "agent" else None,
         )
         out_path = manifest.save(out_dir / f"{ep.episode_id}.clip_manifest.json")
         state.mark_processed(ep.guid)
@@ -137,8 +177,8 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
 
 def _cmd_enrich_scenes(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    if args.model:
-        cfg.llm.model = args.model
+    target_manifest_path = Path(args.out or args.manifest).resolve()
+    _apply_llm_cli_args(cfg, args, default_agent_dir=target_manifest_path.parent / "agent_tasks")
     manifest = ClipManifest.load(args.manifest)
     raw_segs = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
     segments = [
@@ -289,6 +329,18 @@ def _cmd_sheet(args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_agent_status(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    raw_dir = args.agent_dir_pos or args.agent_dir or cfg.llm.agent_dir
+    if not raw_dir:
+        print("Agent directory is required (pass positional <agent_dir> or --agent-dir).", file=sys.stderr)
+        return 2
+    store = AgentTaskStore(raw_dir)
+    status = store.inspect_status()
+    print(format_agent_status(status))
+    return 0 if status["ready"] else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="podclip",
@@ -326,6 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--no-scene-context", action="store_true", help="Disable GM scene-context extraction for StoryPipe")
     p_an.add_argument("--scene-context-top-n", type=int, default=None, help="Number of top clips to enrich with GM scene context")
     p_an.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
+    _add_llm_mode_args(p_an)
     p_an.set_defaults(func=_cmd_analyze)
 
     # backfill
@@ -346,7 +399,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bf.add_argument("--force", action="store_true", help="Re-process already seen GUIDs")
     p_bf.add_argument("--backend", default=None, help="Transcription backend")
     p_bf.add_argument("--no-prefilter", action="store_true", help="Disable audio energy pre-filter")
+    p_bf.add_argument("--model", default=None, help="Override LLM model")
     p_bf.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
+    _add_llm_mode_args(p_bf)
     p_bf.set_defaults(func=_cmd_backfill)
 
 
@@ -360,6 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_es.add_argument("--model", default=None, help="Override LLM model")
     p_es.add_argument("--overwrite", action="store_true", help="Re-extract scene_context even if already present")
     p_es.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
+    _add_llm_mode_args(p_es)
     p_es.set_defaults(func=_cmd_enrich_scenes)
 
     # export
@@ -437,13 +493,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc2.add_argument("--csv", required=True, help="Input review CSV path")
     p_sc2.set_defaults(func=_cmd_sheet)
 
+    # agent-status
+    p_as = sub.add_parser(
+        "agent-status",
+        help="Inspect pending/completed/invalid tasks in an --llm-mode agent directory",
+    )
+    p_as.add_argument("agent_dir_pos", nargs="?", default=None, help="Path to agent_tasks directory")
+    p_as.add_argument("--agent-dir", default=None, help="Path to agent_tasks directory (alternative to positional)")
+    p_as.set_defaults(func=_cmd_agent_status)
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except AgentTasksPendingError as exc:
+        print(
+            f"[agent-mode] Stage '{exc.stage}': {len(exc.pending_tasks)} prompt task(s) pending "
+            f"({exc.completed_count} already completed).",
+            file=sys.stderr,
+        )
+        print(f"[agent-mode] Agent directory : {exc.agent_dir}", file=sys.stderr)
+        print(f"[agent-mode] Instructions    : {exc.agent_dir / 'AGENT_INSTRUCTIONS.md'}", file=sys.stderr)
+        for item in exc.pending_tasks[:10]:
+            print(
+                f"  - {item['task_id']}: prompts/{item['task_id']}.json -> responses/{item['task_id']}.json",
+                file=sys.stderr,
+            )
+        if len(exc.pending_tasks) > 10:
+            print(f"  ... and {len(exc.pending_tasks) - 10} more.", file=sys.stderr)
+        print(
+            "[agent-mode] Write the JSON responses into responses/ and re-run the exact same command.",
+            file=sys.stderr,
+        )
+        return 2
 
 
 if __name__ == "__main__":

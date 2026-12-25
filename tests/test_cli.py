@@ -118,6 +118,29 @@ def test_cli_sheet_csv_and_export(synthetic_wav: Path, tmp_path: Path) -> None:
     )
     assert (sp_out / "ep_cli_clip_001" / "episode.plan.json").is_file()
 
+    sp_ss_out = tmp_path / "out_storypipe_splitscreen"
+    assert (
+        main(
+            [
+                "export",
+                "--manifest",
+                str(manifest_path),
+                "--media",
+                str(synthetic_wav),
+                "--mode",
+                "storypipe",
+                "--storypipe-mode",
+                "splitscreen",
+                "--only-approved",
+                "--out",
+                str(sp_ss_out),
+            ]
+        )
+        == 0
+    )
+    assert (sp_ss_out / "ep_cli_clip_001" / "episode.plan.json").is_file()
+    assert (sp_ss_out / "ep_cli_clip_001" / "splitscreen_project_scaffold.json").is_file()
+
     vc_out = tmp_path / "out_video"
     assert (
         main(

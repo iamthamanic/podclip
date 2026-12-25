@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import DEFAULT_STORYPIPE_PERFORMANCES, PodclipConfig
+from ..config import DEFAULT_STORYPIPE_PERFORMANCES, VALID_STORYPIPE_MODES, PodclipConfig
 from ..ingest import slugify_id
 from ..llm import STORYPIPE_ACTION_KINDS, STORYPIPE_DELIVERY_STYLES
 from ..manifest import ClipCandidate, ClipLine, ClipManifest, SceneContext
@@ -29,6 +29,109 @@ DEFAULT_ACTOR_SLOTS: list[tuple[str, list[float]]] = [
     ("profile_right", [0.18, 0.84]),
     ("profile_left", [0.82, 0.84]),
 ]
+
+OFFSCREEN_ROLE_NAMES: frozenset[str] = frozenset({
+    "erzähler",
+    "erzaehler",
+    "spielleiter",
+    "gm",
+    "dm",
+    "narrator",
+})
+
+SPEAKER_BADGE_COLORS: tuple[str, ...] = (
+    "#3B82F6",
+    "#E67E22",
+    "#9B59B6",
+    "#14B8A6",
+    "#E11D48",
+    "#22C55E",
+)
+
+
+def _is_offscreen_role(role: str) -> bool:
+    return (role or "").strip().lower() in OFFSCREEN_ROLE_NAMES
+
+
+def _build_source_edit(clip: ClipCandidate, ordered_lines: list[ClipLine]) -> dict[str, Any]:
+    """Build a StoryPipe 0.9.0 split-screen source_edit block list from clip source ranges."""
+    blocks: list[dict[str, Any]] = []
+    if clip.segments:
+        for idx, seg in enumerate(clip.segments, start=1):
+            s_in = max(0.0, round(float(seg.start), 3))
+            s_out = round(float(seg.end), 3)
+            if s_out <= s_in:
+                continue
+            blocks.append(
+                {
+                    "id": f"B{idx:02d}_{slugify_id(seg.kind or 'main')}",
+                    "source_in_s": s_in,
+                    "source_out_s": s_out,
+                    "crops": [{"at_s": 0.0, "x": 0, "y": 0, "w": 1080, "h": 960}],
+                }
+            )
+    if not blocks:
+        s_in = max(0.0, round(min(float(ln.start) for ln in ordered_lines), 3))
+        s_out = max(s_in + 0.1, round(max(float(ln.end) for ln in ordered_lines), 3))
+        blocks.append(
+            {
+                "id": "B01_main",
+                "source_in_s": s_in,
+                "source_out_s": s_out,
+                "crops": [{"at_s": 0.0, "x": 0, "y": 0, "w": 1080, "h": 960}],
+            }
+        )
+    return {
+        "media": "episode",
+        "crossfade_ms": 180,
+        "hold_ms": 400,
+        "blocks": blocks,
+    }
+
+
+def _build_splitscreen_scaffold(cast: dict[str, dict[str, Any]], sample_rate: int) -> dict[str, Any]:
+    """Build a ready-to-adapt StoryPipe 0.9.0 splitscreen storypipe.project.json scaffold."""
+    speakers: dict[str, dict[str, str]] = {}
+    for idx, role in enumerate(cast.keys()):
+        speakers[role] = {
+            "label": role.upper(),
+            "color": SPEAKER_BADGE_COLORS[idx % len(SPEAKER_BADGE_COLORS)],
+        }
+    return {
+        "mode": "splitscreen",
+        "format": {
+            "width": 1080,
+            "height": 1920,
+            "animation_fps": 25,
+            "delivery_fps": 25,
+            "sample_rate": int(sample_rate),
+        },
+        "features": {"splitscreen": {"enabled": True}},
+        "layout": {
+            "id": "split_vertical",
+            "regions": {
+                "top": {"x": 0, "y": 0, "w": 1080, "h": 960, "kind": "cartoon", "canvas": [1240, 1100]},
+                "bottom": {"x": 0, "y": 960, "w": 1080, "h": 960, "kind": "source_video"},
+            },
+            "seam": {"y": 958, "height": 4, "color": "#E6B84C"},
+        },
+        "source_edit": {
+            "crossfade_ms": 180,
+            "crossfade_curve": "triangle",
+            "hold_ms": 400,
+            "cartoon_crossfade_ms": 160,
+        },
+        "encode": {
+            "crf": 18,
+            "preset": "medium",
+            "audio_bitrate": "192k",
+            "phone": {"crf": 23, "audio_bitrate": "128k"},
+        },
+        "captions": {
+            "style": "speaker_badge",
+            "speakers": speakers,
+        },
+    }
 
 
 def _cut_wav_take(
@@ -377,6 +480,12 @@ class StoryPipeExporter(Exporter):
         config: PodclipConfig,
     ) -> dict[str, Any]:
         sp_cfg = config.storypipe
+        sp_mode = (sp_cfg.mode or "cartoon").strip().lower()
+        if sp_mode not in VALID_STORYPIPE_MODES:
+            raise ValueError(
+                f"Invalid StoryPipe mode {sp_mode!r}. Expected one of: {', '.join(sorted(VALID_STORYPIPE_MODES))}"
+            )
+        is_splitscreen = sp_mode == "splitscreen"
         is_talk = manifest.metadata.get("podcast_mode") == "talk"
         exclude_ooc = False if is_talk else sp_cfg.exclude_ooc
         ordered_lines: list[ClipLine] = clip.ordered_lines(exclude_ooc=exclude_ooc)
@@ -436,6 +545,7 @@ class StoryPipeExporter(Exporter):
                     "rig": slugify_id(rig_cfg["rig"]),
                     "species": rig_cfg.get("species", "human"),
                     "voice_profile": voice_id,
+                    **({"offscreen": True} if (is_splitscreen and _is_offscreen_role(character)) else {}),
                 }
                 takes_by_voice[voice_id] = {}
                 voice_display[voice_id] = f"{character} (Podclip Import)"
@@ -471,6 +581,11 @@ class StoryPipeExporter(Exporter):
                 "text": ln.text.strip(),
                 "performance": clean_perf,
             }
+            if is_splitscreen:
+                word_count = max(1, len(ln.text.strip().split()))
+                plan_line["speaker_turns"] = [
+                    {"speaker": character, "word_start": 0, "word_end": word_count}
+                ]
             if lp and lp.delivery_style in STORYPIPE_DELIVERY_STYLES and lp.delivery_style != "normal":
                 plan_line["delivery"] = {
                     "style": lp.delivery_style,
@@ -503,6 +618,8 @@ class StoryPipeExporter(Exporter):
             )
 
         for r_idx, character in enumerate(char_order):
+            if is_splitscreen and cast[character].get("offscreen"):
+                continue
             view, pos = DEFAULT_ACTOR_SLOTS[r_idx % len(DEFAULT_ACTOR_SLOTS)]
             actor_id = slugify_id(f"actor_{character.lower()}")
             actor_id_by_role[character.lower()] = actor_id
@@ -599,14 +716,16 @@ class StoryPipeExporter(Exporter):
             plan_notes.append("Full scene builder handoff & missing-assets checklist: see scene_brief.json")
 
         episode_plan: dict[str, Any] = {
-            "schema_version": "3.3",
+            "schema_version": "3.9" if is_splitscreen else "3.3",
             "kind": "storypipe.episode_plan",
+            "mode": sp_mode,
             "episode_id": clip_slug,
             "title": clip.title,
             "language": lang_tag,
             "status": "draft",
             "notes": plan_notes,
             "cast": cast,
+            **({"source_edit": _build_source_edit(clip, ordered_lines)} if is_splitscreen else {}),
             "blocks": [block_obj],
         }
 
@@ -616,6 +735,15 @@ class StoryPipeExporter(Exporter):
             encoding="utf-8",
         )
         artifacts.append(str(plan_path))
+
+        scaffold_path: Path | None = None
+        if is_splitscreen:
+            scaffold_path = clip_dir / "splitscreen_project_scaffold.json"
+            scaffold_path.write_text(
+                json.dumps(_build_splitscreen_scaffold(cast, sp_cfg.sample_rate), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            artifacts.append(str(scaffold_path))
 
         # Write scene_brief.json for StoryPipe's scene builder
         scene_brief = _build_scene_brief(
@@ -676,6 +804,7 @@ class StoryPipeExporter(Exporter):
 
         meta = {
             "mode": self.name,
+            "storypipe_mode": sp_mode,
             "episode_id": manifest.source.episode_id,
             "campaign_id": manifest.campaign_id,
             "podcast_mode": manifest.metadata.get("podcast_mode", "roleplay"),
@@ -691,6 +820,7 @@ class StoryPipeExporter(Exporter):
             "line_provenance": line_provenance,
             "episode_plan_path": str(plan_path),
             "scene_brief_path": str(brief_path),
+            **({"splitscreen_scaffold_path": str(scaffold_path)} if scaffold_path else {}),
             "voice_registry_paths": voice_files,
             "tags": clip.metadata.get("tags", []),
             "caption_copy": clip.metadata.get("caption_copy", ""),
@@ -704,9 +834,11 @@ class StoryPipeExporter(Exporter):
 
         return {
             "clip_id": clip.clip_id,
+            "storypipe_mode": sp_mode,
             "clip_dir": str(clip_dir),
             "episode_plan_path": str(plan_path),
             "scene_brief_path": str(brief_path),
+            **({"splitscreen_scaffold_path": str(scaffold_path)} if scaffold_path else {}),
             "voice_registry_paths": voice_files,
             "metadata_path": str(meta_path),
             "line_count": len(plan_lines),

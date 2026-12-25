@@ -15,8 +15,28 @@ from podclip.pipeline import analyze_episode
 from podclip.transcribe import TranscriptionBackend, TranscriptSegment
 from podclip.voices import VoiceDB
 
-STORYPIPE_PLAN_SCHEMA = Path("/workspace/katulu/storypipe/src/storypipe/schemas/episode_plan.v3.schema.json")
-STORYPIPE_VOICE_SCHEMA = Path("/workspace/katulu/storypipe/src/storypipe/schemas/voice.v1.schema.json")
+import os
+
+STORYPIPE_CANDIDATES = [
+    Path(os.environ["STORYPIPE_ROOT"]) if os.environ.get("STORYPIPE_ROOT") else None,
+    Path("/workspace/katulu/storypipe"),
+    Path(__file__).resolve().parents[2] / "storypipe-consolidate",
+    Path(__file__).resolve().parents[2] / "storypipe",
+]
+
+
+def _schema_path(name: str) -> Path:
+    for root in STORYPIPE_CANDIDATES:
+        if root is None:
+            continue
+        p = root / "src/storypipe/schemas" / name
+        if p.is_file():
+            return p
+    return Path("/workspace/katulu/storypipe/src/storypipe/schemas") / name
+
+
+STORYPIPE_PLAN_SCHEMA = _schema_path("episode_plan.v3.schema.json")
+STORYPIPE_VOICE_SCHEMA = _schema_path("voice.v1.schema.json")
 
 
 class _TwoSpeakerMockBackend(TranscriptionBackend):

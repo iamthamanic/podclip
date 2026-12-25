@@ -21,8 +21,28 @@ from podclip.manifest import (
     WordTiming,
 )
 
-STORYPIPE_PLAN_SCHEMA = Path("/workspace/katulu/storypipe/src/storypipe/schemas/episode_plan.v3.schema.json")
-STORYPIPE_VOICE_SCHEMA = Path("/workspace/katulu/storypipe/src/storypipe/schemas/voice.v1.schema.json")
+import os
+
+STORYPIPE_CANDIDATES = [
+    Path(os.environ["STORYPIPE_ROOT"]) if os.environ.get("STORYPIPE_ROOT") else None,
+    Path("/workspace/katulu/storypipe"),
+    Path(__file__).resolve().parents[2] / "storypipe-consolidate",
+    Path(__file__).resolve().parents[2] / "storypipe",
+]
+
+
+def _schema_path(name: str) -> Path:
+    for root in STORYPIPE_CANDIDATES:
+        if root is None:
+            continue
+        p = root / "src/storypipe/schemas" / name
+        if p.is_file():
+            return p
+    return Path("/workspace/katulu/storypipe/src/storypipe/schemas") / name
+
+
+STORYPIPE_PLAN_SCHEMA = _schema_path("episode_plan.v3.schema.json")
+STORYPIPE_VOICE_SCHEMA = _schema_path("voice.v1.schema.json")
 
 
 def test_storypipe_exporter_slices_wavs_and_validates_against_storypipe_schemas(
@@ -129,3 +149,84 @@ def test_storypipe_exporter_slices_wavs_and_validates_against_storypipe_schemas(
                 assert wf.getnframes() > 48000  # > 1 second
 
     assert set(seen_takes.keys()) == {"CO01", "L002", "L003"}
+    assert plan["mode"] == "cartoon"
+    assert "source_edit" not in plan
+
+
+def test_storypipe_exporter_splitscreen_mode_validates_against_storypipe_schema(
+    synthetic_wav: Path, tmp_path: Path
+) -> None:
+    faruk_line = ClipLine(
+        line_id="L001",
+        speaker_id="SPEAKER_01",
+        role="Faruk",
+        text="Wo ist der Drache?",
+        start=2.0,
+        end=4.5,
+    )
+    dm_line = ClipLine(
+        line_id="L002",
+        speaker_id="SPEAKER_00",
+        role="Spielleiter",
+        text="Du siehst eine große Eisfläche im Saal.",
+        start=5.0,
+        end=8.5,
+    )
+    clip = ClipCandidate(
+        clip_id="clip_ss_01",
+        title="Splitscreen Test",
+        score=9.2,
+        reason="Split-screen check",
+        status="approved",
+        segments=[
+            ClipSegment(start=2.0, end=4.5, kind="main"),
+            ClipSegment(start=5.0, end=8.5, kind="main"),
+        ],
+        lines=[faruk_line, dm_line],
+    )
+    manifest = ClipManifest(
+        source=MediaSource(kind="video", episode_id="vmd_s5_9", title="VMD S5#9", duration=20.0, language="de"),
+        clips=[clip],
+    )
+
+    cfg = PodclipConfig()
+    cfg.storypipe.mode = "splitscreen"
+    exporter = StoryPipeExporter()
+    out_dir = tmp_path / "splitscreen_out"
+    res = exporter.export(manifest, synthetic_wav, out_dir, config=cfg, only_approved=True)
+
+    assert len(res.exported_clips) == 1
+    info = res.exported_clips[0]
+    assert info["storypipe_mode"] == "splitscreen"
+
+    plan = json.loads(Path(info["episode_plan_path"]).read_text(encoding="utf-8"))
+    assert plan["mode"] == "splitscreen"
+    assert plan["schema_version"] == "3.9"
+    assert plan["cast"]["Spielleiter"]["offscreen"] is True
+    assert "offscreen" not in plan["cast"]["Faruk"]
+    # Offscreen narrator is omitted from block actors
+    actor_roles = [a["role"] for a in plan["blocks"][0]["actors"]]
+    assert "Spielleiter" not in actor_roles
+    assert "Faruk" in actor_roles
+    # Source edit blocks preserved from clip segments
+    assert plan["source_edit"]["media"] == "episode"
+    assert len(plan["source_edit"]["blocks"]) == 2
+    assert plan["source_edit"]["blocks"][0]["source_in_s"] == 2.0
+    assert plan["source_edit"]["blocks"][0]["source_out_s"] == 4.5
+    # Speaker turns present on every line
+    for ln in plan["blocks"][0]["lines"]:
+        assert ln["speaker_turns"][0]["speaker"] == ln["speaker"]
+        assert ln["speaker_turns"][0]["word_start"] == 0
+        assert ln["speaker_turns"][0]["word_end"] >= 1
+
+    # Validate against StoryPipe 0.9.0 schema
+    if STORYPIPE_PLAN_SCHEMA.is_file():
+        schema = json.loads(STORYPIPE_PLAN_SCHEMA.read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator(schema).validate(plan)
+
+    scaffold = json.loads(Path(info["splitscreen_scaffold_path"]).read_text(encoding="utf-8"))
+    assert scaffold["mode"] == "splitscreen"
+    assert scaffold["layout"]["regions"]["top"]["kind"] == "cartoon"
+    assert scaffold["layout"]["regions"]["bottom"]["kind"] == "source_video"
+    assert scaffold["captions"]["style"] == "speaker_badge"
+    assert set(scaffold["captions"]["speakers"].keys()) == {"Faruk", "Spielleiter"}

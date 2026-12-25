@@ -41,6 +41,7 @@ class CampaignConfig:
 
 
 VALID_LLM_MODES = {"api", "agent", "cli"}
+VALID_STORYPIPE_MODES = {"cartoon", "splitscreen"}
 
 
 @dataclass
@@ -83,6 +84,7 @@ class VoicesConfig:
 
 @dataclass
 class StoryPipeConfig:
+    mode: str = "cartoon"  # cartoon | splitscreen (StoryPipe 0.9.0 production mode)
     sample_rate: int = 48000
     default_background: str = "tavern_main"
     default_camera: str = "medium"
@@ -282,7 +284,14 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
 
     sp_raw = raw.get("storypipe") or {}
     env_series_repo = os.getenv("PODCLIP_SERIES_REPO") or ""
+    env_sp_mode = (os.getenv("PODCLIP_STORYPIPE_MODE") or "").strip().lower()
     if sp_raw:
+        raw_sp_mode = (env_sp_mode or str(sp_raw.get("mode") or cfg.storypipe.mode)).strip().lower()
+        if raw_sp_mode not in VALID_STORYPIPE_MODES:
+            raise ValueError(
+                f"Invalid storypipe mode {raw_sp_mode!r}. Expected one of: {', '.join(sorted(VALID_STORYPIPE_MODES))}"
+            )
+        cfg.storypipe.mode = raw_sp_mode
         cfg.storypipe.series_repo = str(sp_raw.get("series_repo") or "")
         cfg.storypipe.sample_rate = int(sp_raw.get("sample_rate", cfg.storypipe.sample_rate))
         cfg.storypipe.default_background = sp_raw.get("default_background", cfg.storypipe.default_background)
@@ -343,6 +352,12 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
 
     wh_raw = raw.get("webhook") or {}
     cfg.webhook_url = os.getenv("WEBHOOK_URL") or wh_raw.get("url") or ""
+    if env_sp_mode:
+        if env_sp_mode not in VALID_STORYPIPE_MODES:
+            raise ValueError(
+                f"Invalid PODCLIP_STORYPIPE_MODE {env_sp_mode!r}. Expected one of: {', '.join(sorted(VALID_STORYPIPE_MODES))}"
+            )
+        cfg.storypipe.mode = env_sp_mode
     if env_series_repo:
         cfg.storypipe.series_repo = env_series_repo
     if cfg.storypipe.series_repo:

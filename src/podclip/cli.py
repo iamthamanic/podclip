@@ -214,6 +214,8 @@ def _cmd_enrich_scenes(args: argparse.Namespace) -> int:
 
 def _cmd_export(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
+    if getattr(args, "storypipe_mode", None):
+        cfg.storypipe.mode = args.storypipe_mode
     if getattr(args, "series_repo", None):
         apply_series_repo(cfg, args.series_repo)
     manifest = ClipManifest.load(args.manifest)
@@ -423,6 +425,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--manifest", required=True, help="Path to clip_manifest.json")
     p_ex.add_argument("--media", default=None, help="Path to local audio/video file for WAV slicing")
     p_ex.add_argument("--mode", required=True, choices=["storypipe", "video_clip"], help="Exporter mode")
+    p_ex.add_argument(
+        "--storypipe-mode",
+        choices=["cartoon", "splitscreen"],
+        default=None,
+        help="StoryPipe 0.9.0 production mode when --mode storypipe (cartoon | splitscreen)",
+    )
     p_ex.add_argument("--out", required=True, help="Output directory")
     p_ex.add_argument("--clip-ids", default=None, help="Comma-separated clip_ids to export")
     p_ex.add_argument("--only-approved", action="store_true", help="Only export clips with status='approved'")

@@ -1,13 +1,15 @@
-"""Tests for RSS parsing, GUID deduplication, and audio energy pre-filter."""
+"""Tests for RSS parsing, GUID deduplication, YouTube playlist parsing, and audio energy pre-filter."""
 from __future__ import annotations
 
+import json
 import math
+import re
 import wave
 from pathlib import Path
 
 import numpy as np
 
-from podclip.ingest import EpisodeStateStore, parse_rss_xml
+from podclip.ingest import EpisodeStateStore, is_youtube_url, list_youtube_playlist, parse_rss_xml
 from podclip.prefilter import detect_energy_windows
 
 SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
@@ -65,3 +67,14 @@ def test_prefilter_detects_high_energy_window(tmp_path: Path) -> None:
     windows = detect_energy_windows(wav_path, window_seconds=8.0, step_seconds=2.0, min_score=0.5)
     assert len(windows) >= 1
     assert any(w.start <= 12.0 and w.end >= 14.0 for w in windows)
+
+
+def test_is_youtube_url_detection() -> None:
+    """Test YouTube URL detection."""
+    assert is_youtube_url("https://www.youtube.com/watch?v=abc123")
+    assert is_youtube_url("https://youtube.com/watch?v=abc123")
+    assert is_youtube_url("https://youtu.be/abc123")
+    assert is_youtube_url("https://m.youtube.com/watch?v=abc123")
+    assert not is_youtube_url("https://example.com/video.mp4")
+    assert not is_youtube_url("https://vimeo.com/123456")
+    assert not is_youtube_url("/local/path/to/file.mp4")

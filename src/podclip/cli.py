@@ -10,15 +10,36 @@ from typing import Sequence
 from .agent_handoff import AgentTasksPendingError, AgentTaskStore, format_agent_status
 from .config import PodclipConfig, load_config, parse_cast_overrides
 from .exporters import get_exporter
-from .ingest import EpisodeStateStore, fetch_rss_episodes
+from .ingest import EpisodeStateStore, fetch_rss_episodes, is_youtube_url, list_youtube_playlist
 from .manifest import ClipManifest, apply_review_csv, export_review_csv
-from .pipeline import analyze_episode, enrich_clips_scene_context
+from .pipeline import AnalysisResult, analyze_episode, enrich_clips_scene_context
 from .series_repo import apply_series_repo
 from .transcribe import TranscriptSegment
 from .manifest import WordTiming
 from .sheets import pull_approvals_from_sheet, push_manifest_to_sheet
 from .voices import VoiceDB
 from .webhook import notify_webhook
+
+
+def _save_full_transcript(
+    segments: list[TranscriptSegment],
+    out_path: Path,
+) -> Path:
+    """Save transcript segments to full_transcript.json for enrich-scenes compatibility."""
+    data = [
+        {
+            "segment_id": s.segment_id,
+            "start": s.start,
+            "end": s.end,
+            "text": s.text,
+            "speaker_id": s.speaker_id,
+            "words": [{"word": w.word, "start": w.start, "end": w.end} for w in s.words],
+        }
+        for s in segments
+    ]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return out_path
 
 
 def _apply_llm_cli_args(
@@ -73,7 +94,6 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         cfg.storypipe.scene_context_top_n = int(args.scene_context_top_n)
     if getattr(args, "series_repo", None):
         apply_series_repo(cfg, args.series_repo)
-    _apply_llm_cli_args(cfg, args, default_agent_dir=Path(args.out_dir).resolve() / "agent_tasks")
 
     overrides = parse_cast_overrides(args.cast_override)
 
@@ -103,7 +123,12 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print("Either --input or --rss must be provided.", file=sys.stderr)
         return 2
 
-    manifest = analyze_episode(
+    youtube_video = getattr(args, "youtube_video", False)
+    youtube_resolution = getattr(args, "youtube_resolution", "720") or "720"
+    keep_media = getattr(args, "keep_media", False)
+    keep_media_dir = getattr(args, "keep_media_dir", None)
+
+    result = analyze_episode(
         target,
         cfg,
         episode_id=ep_id,
@@ -116,9 +141,22 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         guid=guid,
         published_at=published_at,
         unknown_samples_dir=args.samples_dir,
+        youtube_video=youtube_video,
+        youtube_resolution=youtube_resolution,
+        keep_media=keep_media,
+        keep_media_dir=keep_media_dir,
+        return_segments=True,
     )
+    assert isinstance(result, AnalysisResult)
+    manifest = result.manifest
+    segments = result.segments
+
     out_path = manifest.save(args.out)
     print(f"Saved clip manifest ({len(manifest.clips)} clips) -> {out_path}")
+
+    transcript_path = Path(args.out).resolve().parent / "full_transcript.json"
+    _save_full_transcript(segments, transcript_path)
+    print(f"Saved full transcript ({len(segments)} segments) -> {transcript_path}")
     return 0
 
 
@@ -173,6 +211,159 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     print(f"Backfill complete. Processed {processed} episode(s).")
     return 0
 
+
+class YouTubePlaylistStateStore:
+    """Tracks processed YouTube video IDs for playlist batch deduplication."""
+
+    def __init__(self, path: str | Path = ".podclip_yt_state.json") -> None:
+        self.path = Path(path)
+        self._processed: set[str] = set()
+        if self.path.is_file():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self._processed = set(data.get("processed_video_ids", []))
+
+    def is_processed(self, video_id: str) -> bool:
+        return video_id in self._processed
+
+    def mark_processed(self, video_id: str) -> None:
+        self._processed.add(video_id)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps({"processed_video_ids": sorted(self._processed)}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+
+def _cmd_youtube_batch(args: argparse.Namespace) -> int:
+    """Process a YouTube playlist (or list of video URLs) in batch mode."""
+    cfg = load_config(args.config)
+    if args.backend:
+        cfg.transcribe.backend = args.backend
+    _apply_llm_cli_args(cfg, args, default_agent_dir=Path(args.out_dir).resolve() / "agent_tasks")
+    if args.cache_dir:
+        cfg.cache_dir = args.cache_dir
+    if args.no_prefilter:
+        cfg.prefilter.enabled = False
+    if getattr(args, "series_repo", None):
+        apply_series_repo(cfg, args.series_repo)
+
+    overrides = parse_cast_overrides(args.cast_override)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    state = YouTubePlaylistStateStore(args.state_file)
+    base_agent_dir = Path(cfg.llm.agent_dir) if cfg.llm.agent_dir else (out_dir.resolve() / "agent_tasks")
+
+    if args.playlist:
+        print(f"Enumerating YouTube playlist: {args.playlist}")
+        try:
+            entries = list_youtube_playlist(
+                args.playlist,
+                include_filter=args.include_filter,
+                exclude_filter=args.exclude_filter,
+            )
+        except Exception as e:
+            print(f"Failed to enumerate playlist: {e}", file=sys.stderr)
+            return 1
+        print(f"Found {len(entries)} video(s) after deduplication and filtering.")
+    elif args.urls:
+        entries = [{"id": url.split("v=")[-1].split("&")[0], "title": "", "url": url} for url in args.urls]
+    else:
+        print("Either --playlist or --urls must be provided.", file=sys.stderr)
+        return 2
+
+    youtube_video = getattr(args, "youtube_video", False)
+    youtube_resolution = getattr(args, "youtube_resolution", "720") or "720"
+    cleanup_after = getattr(args, "cleanup_after", False)
+    export_mode = getattr(args, "export_mode", None)
+    render = getattr(args, "render", False)
+
+    processed = 0
+    failed = 0
+    skipped = 0
+
+    for idx, entry in enumerate(entries, start=1):
+        video_id = entry["id"]
+        video_url = entry["url"]
+        video_title = entry["title"] or video_id
+
+        if args.limit and processed >= args.limit:
+            print(f"Reached limit of {args.limit} processed videos.")
+            break
+
+        if not args.force and state.is_processed(video_id):
+            skipped += 1
+            print(f"[{idx}/{len(entries)}] Skipping already processed: {video_title}")
+            continue
+
+        print(f"\n[{idx}/{len(entries)}] Processing: {video_title}")
+        print(f"  URL: {video_url}")
+
+        keep_media_dir = out_dir / "media" if youtube_video else None
+
+        try:
+            result = analyze_episode(
+                video_url,
+                cfg,
+                episode_id=video_id,
+                title=video_title,
+                campaign_id=args.campaign,
+                cast_overrides=overrides,
+                podcast_mode=args.podcast_mode,
+                youtube_video=youtube_video,
+                youtube_resolution=youtube_resolution,
+                keep_media=youtube_video,
+                keep_media_dir=keep_media_dir,
+                agent_dir=(base_agent_dir / video_id) if cfg.llm.mode == "agent" else None,
+                return_segments=True,
+            )
+            assert isinstance(result, AnalysisResult)
+            manifest = result.manifest
+            segments = result.segments
+
+            ep_out_dir = out_dir / video_id
+            ep_out_dir.mkdir(parents=True, exist_ok=True)
+
+            manifest_path = manifest.save(ep_out_dir / "clip_manifest.json")
+            transcript_path = _save_full_transcript(segments, ep_out_dir / "full_transcript.json")
+            print(f"  Saved manifest: {manifest_path}")
+            print(f"  Saved transcript: {transcript_path}")
+
+            if export_mode and manifest.clips:
+                media_path = Path(manifest.source.media_path) if manifest.source.media_path else None
+                if media_path and media_path.is_file():
+                    exporter = get_exporter(export_mode)
+                    export_out = ep_out_dir / "export"
+                    export_result = exporter.export(
+                        manifest,
+                        media_path,
+                        export_out,
+                        config=cfg,
+                        render=render,
+                    )
+                    print(f"  Exported {len(export_result.exported_clips)} clip(s) -> {export_result.out_dir}")
+
+                    if cleanup_after and media_path.is_file():
+                        media_path.unlink()
+                        print(f"  Cleaned up source media: {media_path}")
+
+            state.mark_processed(video_id)
+            processed += 1
+            print(f"  Done ({len(manifest.clips)} clips, score range: {min((c.score for c in manifest.clips), default=0):.1f}-{max((c.score for c in manifest.clips), default=0):.1f})")
+
+        except AgentTasksPendingError as e:
+            print(f"  [agent-mode] Pending tasks for {video_id}: {len(e.pending_tasks)}", file=sys.stderr)
+            raise
+        except Exception as e:
+            failed += 1
+            print(f"  ERROR: {e}", file=sys.stderr)
+            if args.stop_on_error:
+                print("Stopping batch due to --stop-on-error.", file=sys.stderr)
+                return 1
+            continue
+
+    print(f"\nYouTube batch complete: {processed} processed, {failed} failed, {skipped} skipped.")
+    return 0 if failed == 0 else 1
 
 
 def _cmd_enrich_scenes(args: argparse.Namespace) -> int:
@@ -380,6 +571,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--no-scene-context", action="store_true", help="Disable GM scene-context extraction for StoryPipe")
     p_an.add_argument("--scene-context-top-n", type=int, default=None, help="Number of top clips to enrich with GM scene context")
     p_an.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
+    p_an.add_argument(
+        "--youtube-video",
+        action="store_true",
+        help="For YouTube URLs: download video instead of audio-only (for video_clip export)",
+    )
+    p_an.add_argument(
+        "--youtube-resolution",
+        default="720",
+        help="For YouTube video download: target resolution height (default: 720)",
+    )
+    p_an.add_argument(
+        "--keep-media",
+        action="store_true",
+        help="Keep the downloaded media file (instead of cleaning up after analysis)",
+    )
+    p_an.add_argument(
+        "--keep-media-dir",
+        default=None,
+        help="Directory to store kept media files (defaults to output directory)",
+    )
     _add_llm_mode_args(p_an)
     p_an.set_defaults(func=_cmd_analyze)
 
@@ -406,6 +617,86 @@ def build_parser() -> argparse.ArgumentParser:
     _add_llm_mode_args(p_bf)
     p_bf.set_defaults(func=_cmd_backfill)
 
+    # youtube-batch
+    p_yt = sub.add_parser(
+        "youtube-batch",
+        help="Batch-process a YouTube playlist or list of video URLs with per-episode error handling",
+    )
+    p_yt.add_argument("--playlist", default=None, help="YouTube playlist URL")
+    p_yt.add_argument(
+        "--urls",
+        nargs="+",
+        default=None,
+        help="List of YouTube video URLs (alternative to --playlist)",
+    )
+    p_yt.add_argument("--out-dir", required=True, help="Output directory for clip_manifest.json files")
+    p_yt.add_argument("--campaign", default=None, help="Active campaign ID for batch episodes")
+    p_yt.add_argument(
+        "--cast-override",
+        action="append",
+        default=[],
+        help="Character override in format speaker_id=Character (repeatable)",
+    )
+    p_yt.add_argument("--podcast-mode", choices=["roleplay", "talk"], default=None, help="Override podcast mode")
+    p_yt.add_argument("--cache-dir", default=None, help="Optional local audio cache dir")
+    p_yt.add_argument(
+        "--state-file",
+        default=".podclip_yt_state.json",
+        help="Video ID deduplication state file",
+    )
+    p_yt.add_argument("--limit", type=int, default=0, help="Max number of new videos to process (0 = all)")
+    p_yt.add_argument("--force", action="store_true", help="Re-process already seen video IDs")
+    p_yt.add_argument("--backend", default=None, help="Transcription backend")
+    p_yt.add_argument("--no-prefilter", action="store_true", help="Disable audio energy pre-filter")
+    p_yt.add_argument("--model", default=None, help="Override LLM model")
+    p_yt.add_argument(
+        "--series-repo",
+        default=None,
+        help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets",
+    )
+    p_yt.add_argument(
+        "--include-filter",
+        default=None,
+        help="Regex pattern: only titles matching this are processed",
+    )
+    p_yt.add_argument(
+        "--exclude-filter",
+        default=None,
+        help="Regex pattern: titles matching this are skipped (trailers, extras)",
+    )
+    p_yt.add_argument(
+        "--youtube-video",
+        action="store_true",
+        help="Download video (for video_clip export) instead of audio-only",
+    )
+    p_yt.add_argument(
+        "--youtube-resolution",
+        default="720",
+        help="Target video resolution height (default: 720)",
+    )
+    p_yt.add_argument(
+        "--export-mode",
+        choices=["storypipe", "video_clip"],
+        default=None,
+        help="Optionally export clips after analysis (storypipe | video_clip)",
+    )
+    p_yt.add_argument(
+        "--render",
+        action="store_true",
+        help="Render 9:16 MP4 when --export-mode video_clip",
+    )
+    p_yt.add_argument(
+        "--cleanup-after",
+        action="store_true",
+        help="Delete the large source video file after export to save disk space",
+    )
+    p_yt.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        help="Stop batch on first error (default: continue processing other videos)",
+    )
+    _add_llm_mode_args(p_yt)
+    p_yt.set_defaults(func=_cmd_youtube_batch)
 
     # enrich-scenes
     p_es = sub.add_parser("enrich-scenes", help="Extract GM scene context into clip_manifest.json from a full transcript")

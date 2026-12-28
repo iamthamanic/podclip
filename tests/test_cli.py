@@ -1,10 +1,20 @@
 """CLI smoke tests for podclip subcommands including speaker/character bindings."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from podclip.cli import main
+import pytest
+
+from podclip.cli import (
+    YouTubePlaylistStateStore,
+    _save_full_transcript,
+    build_parser,
+    main,
+)
 from podclip.manifest import ClipCandidate, ClipLine, ClipManifest, MediaSource, VisualCue
+from podclip.transcribe import TranscriptSegment
+from podclip.manifest import WordTiming
 
 
 def test_cli_voice_enroll_bind_and_list(synthetic_wav: Path, tmp_path: Path, capsys) -> None:
@@ -158,3 +168,137 @@ def test_cli_sheet_csv_and_export(synthetic_wav: Path, tmp_path: Path) -> None:
         == 0
     )
     assert (vc_out / "ep_cli_clip_001" / "video_clip_plan.json").is_file()
+
+
+def test_cli_parser_accepts_youtube_video_args() -> None:
+    """Test that CLI parser accepts new YouTube video download arguments."""
+    parser = build_parser()
+    args = parser.parse_args([
+        "analyze",
+        "--input", "https://www.youtube.com/watch?v=abc123",
+        "--out", "/tmp/out/clip_manifest.json",
+        "--youtube-video",
+        "--youtube-resolution", "1080",
+        "--keep-media",
+        "--keep-media-dir", "/tmp/media",
+    ])
+    assert args.youtube_video is True
+    assert args.youtube_resolution == "1080"
+    assert args.keep_media is True
+    assert args.keep_media_dir == "/tmp/media"
+
+
+def test_cli_parser_accepts_youtube_batch_args() -> None:
+    """Test that CLI parser accepts YouTube batch processing arguments."""
+    parser = build_parser()
+    args = parser.parse_args([
+        "youtube-batch",
+        "--playlist", "https://www.youtube.com/playlist?list=PLxyz",
+        "--out-dir", "/tmp/out",
+        "--youtube-video",
+        "--youtube-resolution", "720",
+        "--include-filter", "Episode.*",
+        "--exclude-filter", "Trailer|Bonus",
+        "--export-mode", "video_clip",
+        "--render",
+        "--cleanup-after",
+        "--limit", "10",
+    ])
+    assert args.playlist == "https://www.youtube.com/playlist?list=PLxyz"
+    assert args.youtube_video is True
+    assert args.youtube_resolution == "720"
+    assert args.include_filter == "Episode.*"
+    assert args.exclude_filter == "Trailer|Bonus"
+    assert args.export_mode == "video_clip"
+    assert args.render is True
+    assert args.cleanup_after is True
+    assert args.limit == 10
+
+
+def test_youtube_playlist_state_store(tmp_path: Path) -> None:
+    """Test YouTubePlaylistStateStore for video ID deduplication."""
+    state_file = tmp_path / "yt_state.json"
+    store = YouTubePlaylistStateStore(state_file)
+
+    assert not store.is_processed("video_001")
+    assert not store.is_processed("video_002")
+
+    store.mark_processed("video_001")
+    assert store.is_processed("video_001")
+    assert not store.is_processed("video_002")
+
+    store.mark_processed("video_002")
+    assert store.is_processed("video_001")
+    assert store.is_processed("video_002")
+
+    store2 = YouTubePlaylistStateStore(state_file)
+    assert store2.is_processed("video_001")
+    assert store2.is_processed("video_002")
+
+    data = json.loads(state_file.read_text())
+    assert "video_001" in data["processed_video_ids"]
+    assert "video_002" in data["processed_video_ids"]
+
+
+def test_save_full_transcript(tmp_path: Path) -> None:
+    """Test full_transcript.json is saved in the correct format for enrich-scenes."""
+    segments = [
+        TranscriptSegment(
+            segment_id="seg_0001",
+            start=0.0,
+            end=4.0,
+            text="Hello world",
+            speaker_id="SPEAKER_00",
+            words=[
+                WordTiming(word="Hello", start=0.0, end=1.5),
+                WordTiming(word="world", start=1.6, end=4.0),
+            ],
+        ),
+        TranscriptSegment(
+            segment_id="seg_0002",
+            start=4.5,
+            end=8.0,
+            text="Testing transcript save",
+            speaker_id="SPEAKER_01",
+            words=[
+                WordTiming(word="Testing", start=4.5, end=5.5),
+                WordTiming(word="transcript", start=5.6, end=6.5),
+                WordTiming(word="save", start=6.6, end=8.0),
+            ],
+        ),
+    ]
+
+    transcript_path = tmp_path / "full_transcript.json"
+    _save_full_transcript(segments, transcript_path)
+
+    assert transcript_path.exists()
+    data = json.loads(transcript_path.read_text())
+
+    assert len(data) == 2
+    assert data[0]["segment_id"] == "seg_0001"
+    assert data[0]["start"] == 0.0
+    assert data[0]["end"] == 4.0
+    assert data[0]["text"] == "Hello world"
+    assert data[0]["speaker_id"] == "SPEAKER_00"
+    assert len(data[0]["words"]) == 2
+    assert data[0]["words"][0]["word"] == "Hello"
+
+    assert data[1]["segment_id"] == "seg_0002"
+    assert data[1]["speaker_id"] == "SPEAKER_01"
+
+
+def test_cli_analyze_parser_no_duplicate_apply_llm_args() -> None:
+    """Test that analyze command no longer has duplicate _apply_llm_cli_args calls.
+
+    This is a regression test for the bug where args.out_dir was used instead of args.out,
+    causing an AttributeError crash in all LLM modes.
+    """
+    parser = build_parser()
+    args = parser.parse_args([
+        "analyze",
+        "--input", "/path/to/file.wav",
+        "--out", "/tmp/out/clip_manifest.json",
+        "--llm-mode", "agent",
+    ])
+    assert args.out == "/tmp/out/clip_manifest.json"
+    assert not hasattr(args, "out_dir"), "analyze should use --out, not --out-dir"

@@ -200,16 +200,47 @@ def _download_http(url: str, dst: Path, timeout_seconds: float = 300.0) -> Path:
     return dst
 
 
-def _download_youtube(url: str, out_dir: Path) -> Path:
+def _download_youtube(
+    url: str,
+    out_dir: Path,
+    *,
+    video: bool = False,
+    resolution: str = "720",
+    no_playlist: bool = True,
+) -> Path:
+    """Download YouTube media via yt-dlp.
+
+    Args:
+        url: YouTube video URL.
+        out_dir: Directory for downloaded file.
+        video: If True, download video (at given resolution); if False, audio-only.
+        resolution: Target video height (e.g. "720", "1080"). Ignored if video=False.
+        no_playlist: If True, ignore playlist and download only the video at the URL.
+
+    Returns:
+        Path to downloaded media file.
+    """
     yt_dlp = shutil.which("yt-dlp")
     if not yt_dlp:
         raise RuntimeError("yt-dlp is not installed. Install with: pip install 'podclip[yt]'")
+
     template = str(out_dir / "yt_media.%(ext)s")
+
+    if video:
+        format_spec = f"bestvideo[height<={resolution}]+bestaudio/best[height<={resolution}]/best"
+    else:
+        format_spec = "bestaudio/best"
+
+    cmd = [yt_dlp, "-f", format_spec, "-o", template]
+    if no_playlist:
+        cmd.append("--no-playlist")
+    cmd.append(url)
+
     proc = subprocess.run(
-        [yt_dlp, "-f", "bestaudio/best", "-o", template, url],
+        cmd,
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=1800,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"yt-dlp failed: {proc.stderr.strip()[-400:]}")
@@ -219,12 +250,72 @@ def _download_youtube(url: str, out_dir: Path) -> Path:
     return matches[0]
 
 
+def list_youtube_playlist(
+    playlist_url: str,
+    *,
+    include_filter: str | None = None,
+    exclude_filter: str | None = None,
+    timeout_seconds: float = 120.0,
+) -> list[dict[str, str]]:
+    """Enumerate video entries in a YouTube playlist via yt-dlp.
+
+    Args:
+        playlist_url: YouTube playlist URL.
+        include_filter: Optional regex pattern; only titles matching are included.
+        exclude_filter: Optional regex pattern; titles matching are excluded.
+        timeout_seconds: Timeout for yt-dlp subprocess.
+
+    Returns:
+        List of dicts with keys: id, title, url (deduplicated by video ID, in playlist order).
+    """
+    yt_dlp = shutil.which("yt-dlp")
+    if not yt_dlp:
+        raise RuntimeError("yt-dlp is not installed. Install with: pip install 'podclip[yt]'")
+
+    proc = subprocess.run(
+        [
+            yt_dlp,
+            "--flat-playlist",
+            "-J",
+            playlist_url,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"yt-dlp playlist enumeration failed: {proc.stderr.strip()[-400:]}")
+
+    data = json.loads(proc.stdout)
+    entries = data.get("entries") or []
+
+    seen_ids: set[str] = set()
+    results: list[dict[str, str]] = []
+    for e in entries:
+        vid = e.get("id") or e.get("url", "")
+        title = e.get("title") or ""
+        if not vid or vid in seen_ids:
+            continue
+        if include_filter and not re.search(include_filter, title, re.IGNORECASE):
+            continue
+        if exclude_filter and re.search(exclude_filter, title, re.IGNORECASE):
+            continue
+        seen_ids.add(vid)
+        url = e.get("url") or f"https://www.youtube.com/watch?v={vid}"
+        if not url.startswith("http"):
+            url = f"https://www.youtube.com/watch?v={vid}"
+        results.append({"id": vid, "title": title, "url": url})
+
+    return results
+
+
 @dataclass
 class PreparedMedia:
     source: MediaSource
     raw_path: Path
     wav_path: Path
     is_temporary: bool
+    keep_media: bool = False
 
 
 @contextmanager
@@ -240,20 +331,34 @@ def prepare_media(
     feed_url: str | None = None,
     guid: str | None = None,
     published_at: str | None = None,
+    youtube_video: bool = False,
+    youtube_resolution: str = "720",
+    keep_media: bool = False,
+    keep_media_dir: str | Path | None = None,
 ) -> Iterator[PreparedMedia]:
     """Acquire audio/video into a temporary workspace (or optional cache) and extract canonical WAV.
 
-    Temporary files are always deleted on exit so full podcast media never lingers in the repo.
+    Temporary files are always deleted on exit so full podcast media never lingers in the repo,
+    unless keep_media=True (and keep_media_dir is set), in which case the original media file
+    is copied to that directory before cleanup.
     """
     kind = detect_source_kind(target, from_rss=from_rss)
     with tempfile.TemporaryDirectory(prefix="podclip_") as tmp:
         tmp_dir = Path(tmp)
         is_temp = True
         media_url: str | None = target if is_url(target) else None
+        kept_media_path: Path | None = None
 
         if is_youtube_url(target):
-            raw_path = _download_youtube(target, tmp_dir)
+            raw_path = _download_youtube(
+                target,
+                tmp_dir,
+                video=youtube_video,
+                resolution=youtube_resolution,
+            )
             default_title = title or raw_path.stem
+            if youtube_video:
+                kind = "video"
         elif is_url(target):
             parsed_name = Path(urlparse(target).path).name or "episode.mp3"
             if cache_dir:
@@ -279,12 +384,20 @@ def prepare_media(
         duration = probe_duration(wav_path)
         ep_id = slugify_id(episode_id or default_title)
 
+        if keep_media and keep_media_dir:
+            kdir = Path(keep_media_dir)
+            kdir.mkdir(parents=True, exist_ok=True)
+            kept_media_path = kdir / f"{ep_id}{raw_path.suffix}"
+            if not kept_media_path.exists():
+                shutil.copy2(raw_path, kept_media_path)
+            is_temp = False
+
         source = MediaSource(
             kind=kind,
             episode_id=ep_id,
             title=default_title,
             media_url=media_url,
-            media_path=None if is_temp else str(raw_path),
+            media_path=str(kept_media_path) if kept_media_path else (None if is_temp else str(raw_path)),
             duration=round(duration, 3),
             language=language,
             feed_url=feed_url,
@@ -293,7 +406,8 @@ def prepare_media(
         )
         yield PreparedMedia(
             source=source,
-            raw_path=raw_path,
+            raw_path=kept_media_path or raw_path,
             wav_path=wav_path,
             is_temporary=is_temp,
+            keep_media=bool(kept_media_path),
         )

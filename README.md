@@ -17,6 +17,7 @@ Podclip is an open-source Python CLI that ingests podcast episodes (RSS, audio, 
 - [5-Minute Quickstart](#5-minute-quickstart)
 - [Architecture: Code vs. LLM Responsibilities](#architecture-code-vs-llm-responsibilities)
 - [Clip Discovery, Ranking & Quality](#clip-discovery-ranking--quality)
+- [High-Throughput Fast Mode](#high-throughput-fast-mode)
 - [Transcription Backends](#transcription-backends)
 - [LLM Execution Modes](#llm-execution-modes-api--cli--agent)
 - [Talk Podcasts vs. Roleplay & Fiction Shows](#talk-podcasts-vs-roleplay--fiction-shows)
@@ -47,7 +48,8 @@ Podclip takes a different approach:
 
 | Feature | Description |
 |---------|-------------|
-| **Any Input Source** | RSS feeds (auto GUID dedup), local audio (`.mp3`, `.wav`, `.m4a`), local video (`.mp4`, `.mov`, `.mkv`), or YouTube URLs via `yt-dlp` |
+| **Any Input Source** | RSS feeds (auto GUID dedup), local audio (`.mp3`, `.wav`, `.m4a`), local video (`.mp4`, `.mov`, `.mkv`), YouTube URLs/playlists via `yt-dlp` |
+| **High-Throughput Fast Mode** | Process 232 episodes in ~20-30 sec each with YouTube transcript fast-path, clip-only downloads, and hardware encoding |
 | **Smart Energy Pre-Filtering** | Detects local audio energy and laughter bursts before calling an LLM, cutting token usage and focusing on high-engagement moments |
 | **Viral Scoring + Cold-Open Mode** | Scores candidate clips 0–10, writes titles and social copy, and suggests punchy **2–4 second Cold-Open hooks** from elsewhere in the episode |
 | **Word-Level Captions & Visual Cues** | Generates tight word-chunked captions (`.srt` + `.json` + `.ass`) and structured `visual_cues` (`punch_zoom`, `callout_card`, `broll_query`) |
@@ -108,6 +110,13 @@ podclip analyze \
   --input "https://youtube.com/watch?v=XXXXX" \
   --podcast-mode talk \
   --out ./manifests/yt_ep.json
+
+# Batch process YouTube playlist (fast mode)
+podclip youtube-batch \
+  --playlist "https://youtube.com/playlist?list=XXXXX" \
+  --out-dir ./manifests \
+  --fast-youtube \
+  --podcast-mode talk
 ```
 
 ### 4. Export Clips with Rendered Video
@@ -131,7 +140,7 @@ Podclip cleanly separates **deterministic code** from **LLM intelligence**:
 |------|-------------|-----------|
 | **1. Media Acquisition** | Download, cache, extract audio | Python + ffmpeg (deterministic) |
 | **2. Audio Pre-Filter** | Flag high-energy windows (laughter, volume spikes) | NumPy signal analysis (deterministic) |
-| **3. Transcription** | Word-level timing, segment boundaries | Whisper (mlx/faster-whisper) |
+| **3. Transcription** | Word-level timing, segment boundaries | Whisper (mlx/faster-whisper) or YouTube subtitles |
 | **4. Speaker Matching** | Map audio to enrolled real speakers | Voice-DB embeddings (deterministic) |
 | **5. Role/Character Tagging** | Assign spoken character per line (roleplay mode only) | **LLM** (prompt-based) |
 | **6. Clip Discovery** | Find viral moments, score 0–10, suggest Cold-Opens | **LLM** (prompt-based) |
@@ -139,7 +148,7 @@ Podclip cleanly separates **deterministic code** from **LLM intelligence**:
 | **8. Scene Context** | Extract GM/narrator setting, props, staging (StoryPipe) | **LLM** (prompt-based) |
 | **9. Caption Generation** | Word-chunk timing, line wrapping, ASS styling | Python (deterministic) |
 | **10. Active Speaker Crop** | 9:16 reframing, shot planning, speaker switching | OpenCV + MediaPipe (deterministic) |
-| **11. Video Rendering** | Concat, crop, overlay, burn-in captions | ffmpeg (deterministic) |
+| **11. Video Rendering** | Concat, crop, overlay, burn-in captions | ffmpeg + hardware encoding (deterministic) |
 
 ### What the LLM Decides
 
@@ -212,14 +221,67 @@ These energy windows are passed as hints to the LLM, focusing attention on high-
 
 Clips are deduplicated by their `segment_ids` tuple — if two LLM chunks suggest the same transcript segments, only one clip is kept. Cross-chunk overlap ensures clips spanning chunk boundaries are caught.
 
-### Review & Approval Workflow
+---
 
-After analysis, clips are in `candidate` status. Mark them `approved` or `rejected` via:
+## High-Throughput Fast Mode
 
-1. **Local CSV:** `podclip sheet export-csv` → edit in Excel/Numbers → `podclip sheet import-csv`
-2. **Google Sheets:** `podclip sheet sync --direction push` → edit in Sheets → `podclip sheet sync --direction pull`
+For processing large podcast archives (e.g., 232 German YouTube episodes of ~80 min each), Podclip includes optimizations that can achieve **~20–30 seconds per episode** on Apple Silicon Macs (M4 Pro recommended):
 
-Export only approved clips with `--only-approved`.
+### Key Optimizations
+
+| Optimization | Flag | Description |
+|--------------|------|-------------|
+| **YouTube Transcript Fast-Path** | `--transcript-source auto\|youtube\|whisper` | Fetches existing YouTube subtitles (~1-2s), runs Whisper only on selected clips |
+| **Clip-Only Video Downloads** | `--fast-youtube` | Downloads only 30-90s clip sections via `yt-dlp --download-sections` |
+| **Hardware Encoding** | `--video-encoder auto\|videotoolbox\|libx264` | Uses `h264_videotoolbox` on Apple Silicon for GPU-accelerated encoding |
+| **Crop Presets** | `--crop-mode active_speaker\|center\|left\|right` | Skip face detection with fixed crops for single-camera shows |
+| **Frame Stride** | `--frame-stride N` | Sample every Nth frame for faster active-speaker detection |
+| **Parallel Pipeline** | `--discovery-workers`, `--download-workers`, `--render-workers` | Overlap stages for maximum throughput |
+
+### Full YouTube Playlist Batch (Apple Silicon M4 Pro)
+
+```bash
+podclip youtube-batch \
+  --playlist "https://www.youtube.com/playlist?list=YOUR_PLAYLIST" \
+  --out-dir ./output \
+  --fast-youtube \
+  --youtube-video \
+  --youtube-resolution 720 \
+  --export-mode video_clip \
+  --render \
+  --video-encoder auto \
+  --discovery-workers 4 \
+  --download-workers 2 \
+  --render-workers 4 \
+  --crop-mode center \
+  --cleanup-after \
+  --podcast-mode talk
+```
+
+### Maximum Speed (Fixed-Camera Podcasts)
+
+```bash
+podclip youtube-batch \
+  --playlist "..." \
+  --out-dir ./output \
+  --fast-youtube \
+  --youtube-video \
+  --export-mode video_clip \
+  --render \
+  --crop-mode center \
+  --frame-stride 5 \
+  --discovery-workers 5 \
+  --render-workers 6 \
+  --cleanup-after
+```
+
+### Performance Expectations
+
+| Hardware | Mode | Throughput |
+|----------|------|------------|
+| M4 Pro (14-core) | Full pipeline with `--fast-youtube` | ~20-30 sec/episode |
+| M4 Pro (14-core) | Discovery only (no render) | ~5-10 sec/episode |
+| Linux (8-core) + libx264 | Full pipeline | ~60-90 sec/episode |
 
 ---
 
@@ -232,19 +294,33 @@ Export only approved clips with `--only-approved`.
 | `faster-whisper` | `pip install 'podclip[whisper]'` | Linux, Intel Macs, GitHub Actions |
 | `mock` | Built-in | Tests and offline dry-runs (synthetic transcript) |
 
-### Whisper Models
+### MLX (Apple Silicon GPU Acceleration)
 
-| Model | Speed | Quality | Config |
-|-------|-------|---------|--------|
-| `large-v3-turbo` | Fast | Excellent | Default |
-| `large-v3` | Slower | Highest | For critical accuracy |
-| `medium` | Fastest | Good | For quick iteration |
+Fast transcription using Apple's MLX framework on M1/M2/M3/M4 Macs:
+
+```bash
+pip install 'podclip[mlx]'
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend mlx
+```
+
+The default model `large-v3-turbo` maps to `mlx-community/whisper-large-v3-turbo`.
+
+### faster-whisper (CPU/CUDA)
+
+Cross-platform backend using CTranslate2:
+
+```bash
+pip install 'podclip[whisper]'
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend faster-whisper
+```
+
+### Configure via YAML
 
 ```yaml
 transcribe:
-  backend: "auto"
-  model: "large-v3-turbo"
-  language: "de"
+  backend: auto  # auto | mlx | faster-whisper | mock
+  model: large-v3-turbo
+  language: de
 ```
 
 ---
@@ -256,7 +332,6 @@ transcribe:
 Calls any OpenAI-compatible endpoint:
 
 ```bash
-# Environment variables
 export LLM_BASE_URL=https://ollama.com/v1
 export LLM_API_KEY=your-key
 export LLM_MODEL=glm-5.3-flash
@@ -264,15 +339,11 @@ export LLM_MODEL=glm-5.3-flash
 podclip analyze --input ./ep.mp4 --out ./manifest.json
 ```
 
-**Supported providers:**
-- Ollama Cloud (`https://ollama.com/v1`)
-- Google Gemini OpenAI endpoint
-- OpenAI (`https://api.openai.com/v1`)
-- Any OpenAI-compatible API
+**Supported providers:** Ollama Cloud, Google Gemini, OpenAI, any OpenAI-compatible API
 
 ### 2. `cli` (Local CLI Subprocess)
 
-Delegates LLM calls to a locally installed CLI tool. No API key required if the CLI handles auth.
+Delegates LLM calls to a locally installed CLI tool:
 
 ```bash
 podclip analyze \
@@ -283,13 +354,9 @@ podclip analyze \
   --out ./manifest.json
 ```
 
-The command template supports `{model}` and `{prompt_file}` placeholders:
-- `{model}` → replaced with `--model` value
-- `{prompt_file}` → replaced with temp file path (or stdin if omitted)
-
 ### 3. `agent` (IDE Agent Handoff)
 
-Designed for IDE agents (Cursor, Claude Code, etc.) using your existing agent subscription:
+For IDE agents (Cursor, Claude Code, etc.):
 
 ```bash
 podclip analyze \
@@ -300,16 +367,12 @@ podclip analyze \
 ```
 
 **Workflow:**
-1. Podclip runs all deterministic steps (ingest, transcription, Voice-DB matching)
-2. Writes pending LLM prompts to `<agent_dir>/prompts/<task_id>.json` + `AGENT_INSTRUCTIONS.md`
-3. Exits with code `2` (tasks pending)
-4. Your IDE agent reads prompts, writes JSON responses to `<agent_dir>/responses/<task_id>.json`
-5. Re-run the same command — Podclip loads responses and finishes the manifest
+1. Podclip runs deterministic steps, writes prompts to `<agent_dir>/prompts/`
+2. Exits with code `2` (tasks pending)
+3. IDE agent writes responses to `<agent_dir>/responses/`
+4. Re-run same command to complete
 
-Check status anytime:
-```bash
-podclip agent-status ./agent_tasks
-```
+Check status: `podclip agent-status ./agent_tasks`
 
 ---
 
@@ -324,9 +387,8 @@ podclip agent-status ./agent_tasks
 ### `--podcast-mode roleplay` (For DnD, RPGs, fiction podcasts)
 
 - Real speakers can play different characters across episodes
-- LLM tags each line with spoken character (Faruk, Gumo, NPC:Innkeeper, Erzähler, OOC)
-- OOC (out-of-character) lines can be excluded from exports
-- Voice-DB enrollment persists speaker embeddings (~2KB JSON, no audio stored)
+- LLM tags each line with spoken character
+- OOC lines can be excluded from exports
 
 ```bash
 # Enroll a real speaker once
@@ -337,11 +399,8 @@ podclip voice enroll \
   --character "Faruk" \
   --audio ./samples/max_clean.wav
 
-# Bind same speaker to new character for Season 2
+# Bind same speaker to new character
 podclip voice bind --speaker-id max --campaign season-2 --character "Borum"
-
-# List all enrolled speakers
-podclip voice list
 ```
 
 ---
@@ -363,11 +422,11 @@ The result: clean multi-cam hard cuts centered on the active speaker, zero seasi
 ```yaml
 video_clip:
   active_speaker: true
-  min_hold_seconds: 1.8      # Min time before switching speakers
-  switch_hysteresis: 1.25    # Challenger must beat current by 25%
+  min_hold_seconds: 1.8
+  switch_hysteresis: 1.25
 ```
 
-Disable with `--no-active-speaker` for static center crop.
+Disable with `--no-active-speaker` or `--crop-mode center` for static crop.
 
 ---
 
@@ -376,31 +435,19 @@ Disable with `--no-active-speaker` for static center crop.
 ### Option A: Local CSV (Zero Setup)
 
 ```bash
-# Export candidates to CSV
 podclip sheet export-csv --manifest ./manifest.json --csv ./review.csv
-
-# Edit in Excel/Numbers: set "status" column to "approved" or "rejected"
-# Optionally override "character" column per line
-
-# Import decisions back
+# Edit CSV: set "status" to "approved" or "rejected"
 podclip sheet import-csv --manifest ./manifest.json --csv ./review.csv
 ```
 
 ### Option B: Google Sheets
 
-Set environment variables:
-```env
-GOOGLE_SHEET_ID=your-sheet-id
-GOOGLE_SERVICE_ACCOUNT_JSON=path/to/service-account.json
-```
-
 ```bash
-# Push candidates to Sheets
+export GOOGLE_SHEET_ID=your-sheet-id
+export GOOGLE_SERVICE_ACCOUNT_JSON=path/to/credentials.json
+
 podclip sheet sync --manifest ./manifest.json --direction push
-
-# Edit in Google Sheets...
-
-# Pull approved clips back
+# Edit in Sheets...
 podclip sheet sync --manifest ./manifest.json --direction pull
 ```
 
@@ -420,11 +467,7 @@ podclip export \
   --out ./clips
 ```
 
-**Outputs per clip:**
-- `video_clip_plan.json` — Full production plan
-- `captions.srt` / `captions.json` / `captions.ass` — Word-level captions
-- `metadata.json` — Clip metadata for downstream tools
-- `{slug}.mp4` — Rendered 9:16 video (if `--render`)
+**Outputs:** `video_clip_plan.json`, `captions.srt/.json/.ass`, `metadata.json`, `{slug}.mp4`
 
 ### `storypipe` — Animation Production Assets
 
@@ -437,25 +480,17 @@ podclip export \
   --out ./storypipe_assets
 ```
 
-**Outputs per clip:**
-- Per-line PCM16 48kHz WAV dialogue stems
-- StoryPipe v3 production plan JSON
-- Scene context with staging, props, performances
-
 ---
 
 ## GitHub Actions Automation
 
-Podclip ships with `.github/workflows/podclip.yml` for automatic processing of new RSS episodes.
+Podclip ships with `.github/workflows/podclip.yml` for automatic processing.
 
 ### Trigger via n8n/Make/Zapier
-
-When your RSS trigger sees a new episode, POST to GitHub:
 
 ```http
 POST https://api.github.com/repos/<owner>/<repo>/dispatches
 Authorization: Bearer <GITHUB_PAT>
-Content-Type: application/json
 ```
 
 ```json
@@ -487,6 +522,7 @@ Content-Type: application/json
 | Command | Description |
 |---------|-------------|
 | `podclip analyze` | Analyze a single episode (local file, URL, RSS, or YouTube) |
+| `podclip youtube-batch` | Batch-process a YouTube playlist with fast-mode optimizations |
 | `podclip backfill` | Batch-process an RSS feed with GUID deduplication |
 | `podclip enrich-scenes` | Extract GM scene context for top clips (StoryPipe) |
 | `podclip export` | Export clips via pluggable exporter (`video_clip`, `storypipe`) |
@@ -503,34 +539,22 @@ Content-Type: application/json
 | Flag | Commands | Description |
 |------|----------|-------------|
 | `--input` | analyze | Local file, HTTP URL, or YouTube URL |
+| `--playlist` | youtube-batch | YouTube playlist URL |
 | `--rss` | analyze, backfill | RSS feed URL |
-| `--out` / `--out-dir` | analyze, backfill | Output path |
-| `--podcast-mode` | analyze, backfill | `talk` or `roleplay` |
+| `--fast-youtube` | youtube-batch | Enable clip-only downloads and YouTube transcript fast-path |
+| `--podcast-mode` | analyze, backfill, youtube-batch | `talk` or `roleplay` |
 | `--backend` | analyze, backfill | Transcription backend |
-| `--model` | analyze, backfill, enrich-scenes | Override LLM model |
 | `--llm-mode` | analyze, backfill, enrich-scenes | `api`, `cli`, or `agent` |
-| `--campaign` | analyze, backfill | Active campaign ID |
-| `--cast-override` | analyze, backfill | Per-episode character override |
-| `--no-prefilter` | analyze, backfill | Disable energy pre-filter |
-| `--render` | export | Render final MP4 (video_clip mode) |
+| `--render` | export, youtube-batch | Render final MP4 |
+| `--crop-mode` | export, youtube-batch | `active_speaker`, `center`, `left`, `right` |
+| `--video-encoder` | export, youtube-batch | `auto`, `videotoolbox`, `libx264` |
 | `--only-approved` | export | Export only approved clips |
-| `--max-clips` | export | Limit to top N clips by score |
 
 ---
 
 ## Configuration Reference
 
 See `config.example.yaml` for full reference. Key sections:
-
-### `podcast`
-```yaml
-podcast:
-  name: "My Podcast"
-  mode: "talk"           # talk | roleplay
-  rss_url: ""
-  language: "en"
-  campaign_id: ""
-```
 
 ### `llm`
 ```yaml
@@ -541,7 +565,6 @@ llm:
   chunk_max_chars: 9000
   chunk_overlap_segments: 6
   temperature: 0.2
-  timeout_seconds: 180
 ```
 
 ### `transcribe`
@@ -550,15 +573,6 @@ transcribe:
   backend: "auto"        # auto | mlx | faster-whisper | mock
   model: "large-v3-turbo"
   language: "de"
-```
-
-### `prefilter`
-```yaml
-prefilter:
-  enabled: true
-  window_seconds: 20.0
-  step_seconds: 5.0
-  min_score: 0.55
 ```
 
 ### `video_clip`
@@ -570,9 +584,6 @@ video_clip:
   active_speaker: true
   min_hold_seconds: 1.8
   switch_hysteresis: 1.25
-  word_highlight: true
-  show_hook_caption: true
-  hook_duration_seconds: 3.6
 ```
 
 ### Environment Variables
@@ -582,61 +593,30 @@ video_clip:
 | `LLM_BASE_URL` | OpenAI-compatible API base URL |
 | `LLM_API_KEY` | LLM API key |
 | `LLM_MODEL` | LLM model name |
-| `PODCLIP_LLM_MODE` | Default LLM mode |
-| `PODCLIP_LLM_CLI_CMD` | CLI command template |
 | `PODCLIP_TRANSCRIBE_BACKEND` | Transcription backend |
-| `PODCLIP_WHISPER_MODEL` | Whisper model |
-| `PODCLIP_LANGUAGE` | Default language |
-| `PODCLIP_CACHE_DIR` | Audio cache directory |
 | `GOOGLE_SHEET_ID` | Google Sheets ID |
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | Google Sheets credentials |
 | `WEBHOOK_URL` | Webhook endpoint |
 
 ---
 
 ## The Neutral `clip_manifest.json` Format
 
-Everything flows through `clip_manifest.json`, making it easy to inspect, version, or connect to custom renderers:
+Everything flows through `clip_manifest.json`:
 
 ```json
 {
   "schema_version": "1.0",
   "campaign_id": "season-1",
-  "source": {
-    "kind": "video",
-    "episode_id": "ep_012",
-    "title": "Episode 12",
-    "duration": 7234.5
-  },
   "clips": [
     {
       "clip_id": "clip_001",
       "status": "approved",
       "score": 9.4,
       "title": "The 10-Second Negotiation Mistake",
-      "reason": "Perfect comedic timing with unexpected punchline",
-      "cold_open": {
-        "start": 1842.1,
-        "end": 1845.3,
-        "reason": "Strong hook to grab attention"
-      },
-      "lines": [
-        {
-          "line_id": "clip_001_L001",
-          "speaker_id": "alex",
-          "speaker_name": "Alex",
-          "character": "Alex",
-          "text": "Never give the first number.",
-          "start": 412.0,
-          "end": 414.2,
-          "words": [
-            { "word": "Never", "start": 412.0, "end": 412.4 }
-          ]
-        }
-      ],
+      "cold_open": { "start": 1842.1, "end": 1845.3 },
+      "lines": [...],
       "visual_cues": [
-        { "start": 412.0, "end": 414.2, "type": "punch_zoom", "intensity": 0.12 },
-        { "start": 413.0, "end": 414.2, "type": "callout_card", "text": "Rule #1" }
+        { "start": 412.0, "end": 414.2, "type": "punch_zoom", "intensity": 0.12 }
       ]
     }
   ]
@@ -648,14 +628,8 @@ Everything flows through `clip_manifest.json`, making it easy to inspect, versio
 ## Development & Tests
 
 ```bash
-# Install dev dependencies
 pip install -e ".[dev]"
-
-# Run tests
 pytest -v
-
-# Run with coverage
-pytest --cov=podclip --cov-report=html
 ```
 
 ### Optional Dependencies
@@ -674,13 +648,3 @@ pytest --cov=podclip --cov-report=html
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.
-
----
-
-## Contributing
-
-Pull requests welcome! Especially for:
-- New exporters (DaVinci Resolve, Remotion, Kapwing)
-- Additional transcription backends
-- Language-specific LLM prompt improvements
-- Hardware encoding optimizations

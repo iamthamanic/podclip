@@ -132,6 +132,17 @@ def test_editorial_crop_plan_hold_hysteresis_and_scene_cuts() -> None:
     assert intervals[2].faces_in_scene == 1
 
 
+try:
+    import cv2
+    HAS_OPENCV = True
+except ImportError:
+    HAS_OPENCV = False
+
+
+import pytest
+
+
+@pytest.mark.skipif(not HAS_OPENCV, reason="OpenCV not installed")
 def test_video_clip_exporter_render_with_active_speaker_e2e(tmp_path: Path) -> None:
     src_mp4 = tmp_path / "synthetic_16x9.mp4"
     subprocess.run(

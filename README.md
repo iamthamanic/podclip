@@ -176,6 +176,61 @@ For recurring fiction or roleplay shows, pass `--series-repo <path>` (or set `PO
 
 ---
 
+## Transcription Backends (`auto` | `mlx` | `faster-whisper` | `mock`)
+
+Podclip supports multiple Whisper transcription backends via `--backend` or `PODCLIP_TRANSCRIBE_BACKEND`:
+
+### 1. `auto` (Default)
+Automatically selects the best available backend:
+- On **Apple Silicon macOS** (arm64 Darwin): Uses `mlx-whisper` if installed, with GPU acceleration
+- On **Linux/CPU** or if `mlx-whisper` is not installed: Falls back to `faster-whisper`
+
+### 2. `mlx` (Apple Silicon GPU Acceleration)
+Fast transcription using Apple's MLX framework on M1/M2/M3/M4 Macs:
+
+```bash
+# Install MLX backend
+pip install 'podclip[mlx]'
+
+# Explicitly use MLX
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend mlx
+
+# Or via environment variable
+PODCLIP_TRANSCRIBE_BACKEND=mlx podclip analyze ...
+```
+
+The default model `large-v3-turbo` maps to `mlx-community/whisper-large-v3-turbo` on HuggingFace. You can specify any HuggingFace MLX model directly with `--model mlx-community/whisper-large-v3`.
+
+### 3. `faster-whisper` (CPU/CUDA)
+Cross-platform backend using CTranslate2, works on Linux, Windows, and macOS:
+
+```bash
+# Install faster-whisper backend
+pip install 'podclip[whisper]'
+
+# Explicitly use faster-whisper
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend faster-whisper
+```
+
+### 4. `mock` (Testing & Development)
+Deterministic synthetic transcript for offline testing and development without Whisper:
+
+```bash
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend mock
+```
+
+### Configure via YAML
+
+```yaml
+# config.yaml
+transcribe:
+  backend: auto  # auto | mlx | faster-whisper | mock
+  model: large-v3-turbo  # or full HuggingFace path
+  language: de
+```
+
+---
+
 ## LLM Execution Modes (`api` | `agent` | `cli`)
 
 Podclip supports three ways to run LLM steps (clip scoring, role tagging, and scene-context extraction) via `--llm-mode` or `PODCLIP_LLM_MODE`:

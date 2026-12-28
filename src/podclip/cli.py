@@ -246,6 +246,34 @@ def _cmd_youtube_batch(args: argparse.Namespace) -> int:
         cfg.prefilter.enabled = False
     if getattr(args, "series_repo", None):
         apply_series_repo(cfg, args.series_repo)
+    
+    # Apply fast mode / high-throughput options
+    fast_youtube = getattr(args, "fast_youtube", False)
+    transcript_source = getattr(args, "transcript_source", "auto")
+    
+    if fast_youtube:
+        # Enable all fast mode optimizations
+        cfg.fast_mode.transcript_source = "auto"
+        cfg.fast_mode.section_download = True
+        cfg.fast_mode.whisper_clips_only = True
+    elif transcript_source:
+        cfg.fast_mode.transcript_source = transcript_source
+    
+    if getattr(args, "discovery_workers", None) is not None:
+        cfg.fast_mode.discovery_workers = args.discovery_workers
+    if getattr(args, "download_workers", None) is not None:
+        cfg.fast_mode.download_workers = args.download_workers
+    if getattr(args, "render_workers", None) is not None:
+        cfg.fast_mode.render_workers = args.render_workers
+        cfg.video_clip.render_workers = args.render_workers
+    if getattr(args, "llm_concurrency", None) is not None:
+        cfg.fast_mode.llm_concurrency = args.llm_concurrency
+    if getattr(args, "video_encoder", None):
+        cfg.video_clip.video_encoder = args.video_encoder
+    if getattr(args, "crop_mode", None):
+        cfg.video_clip.crop_mode = args.crop_mode
+    if getattr(args, "frame_stride", None) is not None:
+        cfg.video_clip.frame_stride = args.frame_stride
 
     overrides = parse_cast_overrides(args.cast_override)
     out_dir = Path(args.out_dir)
@@ -409,6 +437,17 @@ def _cmd_export(args: argparse.Namespace) -> int:
         cfg.storypipe.mode = args.storypipe_mode
     if getattr(args, "series_repo", None):
         apply_series_repo(cfg, args.series_repo)
+    
+    # Apply fast mode / hardware encoding options
+    if getattr(args, "video_encoder", None):
+        cfg.video_clip.video_encoder = args.video_encoder
+    if getattr(args, "render_workers", None) is not None:
+        cfg.video_clip.render_workers = args.render_workers
+    if getattr(args, "crop_mode", None):
+        cfg.video_clip.crop_mode = args.crop_mode
+    if getattr(args, "frame_stride", None) is not None:
+        cfg.video_clip.frame_stride = args.frame_stride
+    
     manifest = ClipManifest.load(args.manifest)
     exporter = get_exporter(args.mode)
 
@@ -695,6 +734,60 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Stop batch on first error (default: continue processing other videos)",
     )
+    # Fast mode / high-throughput batch options
+    p_yt.add_argument(
+        "--transcript-source",
+        choices=["auto", "whisper", "youtube"],
+        default="auto",
+        help="Transcript source: auto (try YouTube subs first), whisper (always Whisper), youtube (subtitles only)",
+    )
+    p_yt.add_argument(
+        "--fast-youtube",
+        action="store_true",
+        help="Enable fast YouTube mode: use subtitles for discovery, section downloads, hardware encoding",
+    )
+    p_yt.add_argument(
+        "--discovery-workers",
+        type=int,
+        default=3,
+        help="Number of parallel transcript/LLM discovery workers (default: 3)",
+    )
+    p_yt.add_argument(
+        "--download-workers",
+        type=int,
+        default=2,
+        help="Number of parallel download workers (default: 2, conservative for rate limits)",
+    )
+    p_yt.add_argument(
+        "--render-workers",
+        type=int,
+        default=0,
+        help="Number of parallel render workers (0 = auto-detect based on hardware)",
+    )
+    p_yt.add_argument(
+        "--llm-concurrency",
+        type=int,
+        default=1,
+        help="Number of parallel LLM chunk requests in api mode (default: 1)",
+    )
+    p_yt.add_argument(
+        "--video-encoder",
+        choices=["auto", "videotoolbox", "libx264"],
+        default="auto",
+        help="Video encoder: auto (detect hardware), videotoolbox (Apple Silicon), libx264 (CPU)",
+    )
+    p_yt.add_argument(
+        "--crop-mode",
+        choices=["active_speaker", "center", "left", "right", "custom"],
+        default="active_speaker",
+        help="Crop/framing mode (default: active_speaker for face tracking)",
+    )
+    p_yt.add_argument(
+        "--frame-stride",
+        type=int,
+        default=1,
+        help="Sample every Nth frame for face detection (1=all, 5-10 for speed)",
+    )
     _add_llm_mode_args(p_yt)
     p_yt.set_defaults(func=_cmd_youtube_batch)
 
@@ -734,6 +827,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ex.add_argument("--series-repo", default=None, help="Path to StoryPipe series repo (or world_bible/) for cast/species/rigs/assets")
     p_ex.add_argument("--webhook-url", default=None, help="Optional n8n/Metricool webhook URL")
+    # Fast mode / hardware encoding options
+    p_ex.add_argument(
+        "--video-encoder",
+        choices=["auto", "videotoolbox", "libx264"],
+        default="auto",
+        help="Video encoder: auto (detect hardware), videotoolbox (Apple Silicon), libx264 (CPU)",
+    )
+    p_ex.add_argument(
+        "--render-workers",
+        type=int,
+        default=0,
+        help="Number of parallel render workers (0 = auto-detect)",
+    )
+    p_ex.add_argument(
+        "--crop-mode",
+        choices=["active_speaker", "center", "left", "right", "custom"],
+        default=None,
+        help="Override crop/framing mode",
+    )
+    p_ex.add_argument(
+        "--frame-stride",
+        type=int,
+        default=None,
+        help="Sample every Nth frame for face detection",
+    )
     p_ex.set_defaults(func=_cmd_export)
 
     # voice

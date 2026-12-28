@@ -9,6 +9,12 @@ Pipeline:
    - Weighted by local audio RMS speech activity so silent movement does not steal focus.
 4. Editorial 9:16 shot planner with minimum hold duration, switch hysteresis, and locked median-cx framing
    (clean multi-cam hard cuts, zero seasick panning).
+
+Fast mode optimizations:
+- Crop presets (center, left, right, custom) to skip face detection entirely
+- Frame striding to sample every Nth frame for faster detection
+- Downscaled detection frames for faster processing
+- Temporal smoothing to reduce jitter
 """
 from __future__ import annotations
 
@@ -19,9 +25,11 @@ import subprocess
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
+
+CropMode = Literal["active_speaker", "center", "left", "right", "custom"]
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +165,146 @@ def clamp_crop_x(center_x: float, crop_w: int, source_width: int) -> int:
     max_x = max(0, source_width - crop_w)
     raw_x = int(round(center_x - crop_w / 2.0))
     return max(0, min(max_x, raw_x))
+
+
+def build_preset_crop_plan(
+    video_path: Path,
+    *,
+    crop_mode: CropMode,
+    target_width: int = 1080,
+    target_height: int = 1920,
+    custom_x: float = 0.5,
+    custom_y: float = 0.5,
+    custom_width: float = 1.0,
+) -> ActiveSpeakerPlan:
+    """Build a simple crop plan using preset positions (no face detection).
+    
+    This is much faster than active speaker detection and suitable for
+    fixed-camera podcast seasons where the speaker positions are known.
+    
+    Args:
+        video_path: Path to video file.
+        crop_mode: Preset crop position (center, left, right, custom).
+        target_width: Output width.
+        target_height: Output height.
+        custom_x: Normalized X center for custom crop (0-1).
+        custom_y: Normalized Y center for custom crop (0-1).
+        custom_width: Width ratio for custom crop (0-1).
+    
+    Returns:
+        ActiveSpeakerPlan with single preset crop interval.
+    """
+    import cv2
+    
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
+    
+    try:
+        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration = total_frames / fps if (total_frames > 0 and fps > 0) else 0.0
+    finally:
+        cap.release()
+    
+    crop_w, crop_h = compute_crop_dimensions(src_w, src_h, target_width, target_height)
+    
+    # Compute crop position based on mode
+    if crop_mode == "center":
+        center_x = src_w / 2.0
+    elif crop_mode == "left":
+        # Left third of frame
+        center_x = src_w / 3.0
+    elif crop_mode == "right":
+        # Right third of frame
+        center_x = (2 * src_w) / 3.0
+    elif crop_mode == "custom":
+        # Custom normalized position
+        center_x = custom_x * src_w
+    else:
+        # Default to center
+        center_x = src_w / 2.0
+    
+    crop_x = clamp_crop_x(center_x, crop_w, src_w)
+    crop_y = max(0, (src_h - crop_h) // 2)
+    
+    # Adjust for custom width if specified
+    if crop_mode == "custom" and custom_width < 1.0:
+        # Scale crop dimensions
+        scaled_crop_w = int(crop_w * custom_width)
+        scaled_crop_w = scaled_crop_w - (scaled_crop_w % 2)  # Ensure even
+        crop_x = clamp_crop_x(center_x, scaled_crop_w, src_w)
+    
+    return ActiveSpeakerPlan(
+        source_width=src_w,
+        source_height=src_h,
+        duration=duration,
+        crop_width=crop_w,
+        crop_height=crop_h,
+        scene_cuts=[],
+        crop_intervals=[
+            CropInterval(
+                start=0.0,
+                end=duration,
+                crop_x=crop_x,
+                crop_y=crop_y,
+                crop_w=crop_w,
+                crop_h=crop_h,
+                track_id=None,
+                faces_in_scene=0,
+                reason=f"preset_{crop_mode}",
+                speaker_score=0.0,
+            )
+        ],
+        detector_backend="preset",
+        lip_backend="none",
+    )
+
+
+def apply_temporal_smoothing(
+    intervals: list[CropInterval],
+    smoothing_frames: int = 3,
+    fps: float = 30.0,
+) -> list[CropInterval]:
+    """Apply temporal smoothing to crop intervals to reduce jitter.
+    
+    This merges very short intervals and smooths crop position transitions
+    to avoid jarring movements.
+    
+    Args:
+        intervals: List of crop intervals to smooth.
+        smoothing_frames: Number of frames to use for smoothing window.
+        fps: Video frame rate.
+    
+    Returns:
+        Smoothed list of crop intervals.
+    """
+    if len(intervals) <= 1 or smoothing_frames <= 0:
+        return intervals
+    
+    min_duration = smoothing_frames / fps
+    
+    # First pass: merge very short intervals into neighbors
+    merged: list[CropInterval] = []
+    for iv in intervals:
+        duration = iv.end - iv.start
+        if not merged:
+            merged.append(iv)
+        elif duration < min_duration:
+            # Merge into previous interval
+            merged[-1].end = iv.end
+        elif (
+            abs(iv.crop_x - merged[-1].crop_x) <= 16
+            and iv.crop_y == merged[-1].crop_y
+        ):
+            # Very similar crop position, merge
+            merged[-1].end = iv.end
+        else:
+            merged.append(iv)
+    
+    return merged
 
 
 def detect_scene_cuts_from_signals(
@@ -587,9 +735,49 @@ def plan_active_speaker_crops(
     switch_hysteresis: float = 1.25,
     known_cut_times: list[float] | None = None,
     models_dir: Path | None = None,
+    frame_stride: int = 1,
+    detection_scale: float = 0.5,
+    temporal_smoothing_frames: int = 3,
+    crop_mode: CropMode = "active_speaker",
+    custom_x: float = 0.5,
+    custom_y: float = 0.5,
+    custom_width: float = 1.0,
 ) -> ActiveSpeakerPlan:
-    """Analyze a concatenated clip video and produce an editorial 9:16 active-speaker crop plan."""
+    """Analyze a concatenated clip video and produce an editorial 9:16 active-speaker crop plan.
+    
+    Args:
+        video_path: Path to video file.
+        target_width: Output width.
+        target_height: Output height.
+        sample_fps: Frame sample rate for analysis.
+        min_hold_seconds: Minimum time to hold on a speaker before switching.
+        switch_hysteresis: Activity ratio required to switch speakers.
+        known_cut_times: Known scene cut timestamps.
+        models_dir: Directory for model files.
+        frame_stride: Sample every Nth frame (1=all, higher=faster but less accurate).
+        detection_scale: Downscale factor for face detection (0.5=half size, faster).
+        temporal_smoothing_frames: Frames to smooth crop transitions.
+        crop_mode: Crop mode (active_speaker, center, left, right, custom).
+        custom_x: Custom crop center X (0-1).
+        custom_y: Custom crop center Y (0-1).
+        custom_width: Custom crop width ratio (0-1).
+    
+    Returns:
+        ActiveSpeakerPlan with crop intervals.
+    """
     import cv2
+    
+    # For non-active_speaker modes, use fast preset crop
+    if crop_mode != "active_speaker":
+        return build_preset_crop_plan(
+            video_path,
+            crop_mode=crop_mode,
+            target_width=target_width,
+            target_height=target_height,
+            custom_x=custom_x,
+            custom_y=custom_y,
+            custom_width=custom_width,
+        )
 
     video_path = Path(video_path)
     cap = cv2.VideoCapture(str(video_path))
@@ -658,10 +846,15 @@ def plan_active_speaker_crops(
         logger.debug("MediaPipe FaceLandmarker unavailable (%s); using mouth-ROI motion.", exc)
 
     # Pass 1: single sequential read for frame-accurate scene cuts + sampled frames
-    sample_step = max(1, int(round(fps / max(1.0, sample_fps))))
+    # Apply frame_stride to further reduce frames to process
+    base_sample_step = max(1, int(round(fps / max(1.0, sample_fps))))
+    sample_step = base_sample_step * max(1, frame_stride)
     cut_timestamps: list[float] = []
     spatial_diffs: list[float] = []
     hist_corrs: list[float] = []
+    
+    # Apply detection_scale for faster face detection
+    det_scale = max(0.25, min(1.0, detection_scale))
 
     prev_tiny_gray: np.ndarray | None = None
     prev_hist: np.ndarray | None = None
@@ -669,7 +862,7 @@ def plan_active_speaker_crops(
     # Store sampled frames' detections along with their timestamp
     sampled_records: list[tuple[float, list[tuple[float, float, float, float, float, float | None, float | None, np.ndarray | None, np.ndarray | None]]]] = []
 
-    det_scale = 0.5 if src_w > 960 else 1.0
+    # det_scale already set above from detection_scale parameter
     frame_idx = 0
 
     try:
@@ -896,6 +1089,14 @@ def plan_active_speaker_crops(
         switch_hysteresis=switch_hysteresis,
     )
 
+    # Apply temporal smoothing if requested
+    if temporal_smoothing_frames > 0:
+        crop_intervals = apply_temporal_smoothing(
+            crop_intervals,
+            smoothing_frames=temporal_smoothing_frames,
+            fps=fps,
+        )
+    
     return ActiveSpeakerPlan(
         source_width=src_w,
         source_height=src_h,

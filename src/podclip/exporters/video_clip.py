@@ -5,11 +5,13 @@ import json
 import logging
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from ..active_speaker import ActiveSpeakerPlan, CropInterval, plan_active_speaker_crops
+from ..hardware_encode import build_encoder_args, get_best_encoder, get_optimal_render_workers
 from ..captions import CaptionChunk, build_caption_chunks, chunks_to_srt
 from ..config import PodclipConfig, VideoClipConfig
 from ..ingest import slugify_id
@@ -475,11 +477,17 @@ def _render_cropped_video_from_concat(
     width: int = 1080,
     height: int = 1920,
     overlay_events: list[OverlayEvent] | None = None,
+    encoder_config: Any | None = None,
 ) -> None:
     """Render a 9:16 MP4 from concatenated source using per-interval editorial crops + overlays + ASS captions."""
+    from ..hardware_encode import build_encoder_args, get_best_encoder
+    
     escaped_ass = _escape_ffmpeg_filter_path(ass_path)
     overlays = list(overlay_events or [])
     filter_parts: list[str] = []
+    
+    # Get encoder config
+    enc_cfg = encoder_config or get_best_encoder("auto")
 
     if len(intervals) == 1:
         iv = intervals[0]
@@ -512,14 +520,14 @@ def _render_cropped_video_from_concat(
             "[vout]",
             "-map",
             "0:a",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
+        ]
+    )
+    
+    # Add encoder-specific arguments (hardware or software)
+    cmd.extend(build_encoder_args(enc_cfg))
+    
+    cmd.extend(
+        [
             "-c:a",
             "aac",
             "-b:a",
@@ -547,6 +555,11 @@ def _render_clip_mp4(
     min_hold_seconds: float = 1.8,
     switch_hysteresis: float = 1.25,
     overlay_events: list[OverlayEvent] | None = None,
+    video_encoder: str = "auto",
+    crop_mode: str = "active_speaker",
+    frame_stride: int = 1,
+    detection_scale: float = 0.5,
+    temporal_smoothing_frames: int = 3,
 ) -> tuple[str, ActiveSpeakerPlan | None]:
     """Render a 9:16 MP4 with burned-in safe-zone overlays + ASS captions."""
     if not segments:
@@ -556,6 +569,9 @@ def _render_clip_mp4(
     escaped_ass = _escape_ffmpeg_filter_path(ass_path)
     overlays = list(overlay_events or [])
 
+    # Get hardware encoder configuration
+    encoder_config = get_best_encoder(video_encoder)
+    
     if has_video and active_speaker:
         with tempfile.TemporaryDirectory(prefix="podclip_asd_") as tmp_dir:
             concat_mp4 = Path(tmp_dir) / "concat.mp4"
@@ -569,6 +585,10 @@ def _render_clip_mp4(
                     min_hold_seconds=min_hold_seconds,
                     switch_hysteresis=switch_hysteresis,
                     known_cut_times=known_cuts,
+                    frame_stride=frame_stride,
+                    detection_scale=detection_scale,
+                    temporal_smoothing_frames=temporal_smoothing_frames,
+                    crop_mode=crop_mode,  # type: ignore
                 )
             except ImportError:
                 logger.warning("OpenCV not installed; falling back to center-crop 9:16 rendering.")
@@ -584,6 +604,7 @@ def _render_clip_mp4(
                     width=width,
                     height=height,
                     overlay_events=overlays,
+                    encoder_config=encoder_config,
                 )
                 return "video_9x16_active_speaker", crop_plan
 
@@ -652,14 +673,14 @@ def _render_clip_mp4(
             "[vout]",
             "-map",
             "[aout]",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
+        ]
+    )
+    
+    # Add encoder-specific arguments (hardware or software)
+    cmd.extend(build_encoder_args(encoder_config))
+    
+    cmd.extend(
+        [
             "-c:a",
             "aac",
             "-b:a",
@@ -727,20 +748,52 @@ class VideoClipExporter(Exporter):
         }
 
         result = ExportResult(mode=self.name, out_dir=out_root)
-        for clip in clips:
-            clip_info = self._export_clip_plan(
-                manifest,
-                clip,
-                src_media,
-                out_root,
-                vc_cfg,
-                cap_cfg,
-                render=render,
-                active_speaker=use_asd,
-                transcript_segments=transcript_segments,
-            )
-            result.exported_clips.append(clip_info)
-            result.artifacts.extend(clip_info["artifacts"])
+        
+        # Determine number of render workers
+        render_workers = vc_cfg.render_workers
+        if render_workers <= 0:
+            render_workers = get_optimal_render_workers()
+        
+        # Prepare export arguments for each clip
+        export_args = [
+            (manifest, clip, src_media, out_root, vc_cfg, cap_cfg, render, use_asd, transcript_segments)
+            for clip in clips
+        ]
+        
+        # Use parallel rendering if enabled and multiple clips
+        if render and render_workers > 1 and len(clips) > 1:
+            with ThreadPoolExecutor(max_workers=render_workers) as executor:
+                futures = {
+                    executor.submit(
+                        self._export_clip_plan,
+                        *args[:6],
+                        render=args[6],
+                        active_speaker=args[7],
+                        transcript_segments=args[8],
+                    ): args[1].clip_id
+                    for args in export_args
+                }
+                
+                for future in as_completed(futures):
+                    clip_id = futures[future]
+                    try:
+                        clip_info = future.result()
+                        result.exported_clips.append(clip_info)
+                        result.artifacts.extend(clip_info["artifacts"])
+                    except Exception as e:
+                        logger.error(f"Failed to export clip {clip_id}: {e}")
+        else:
+            # Sequential export
+            for args in export_args:
+                clip_info = self._export_clip_plan(
+                    *args[:6],
+                    render=args[6],
+                    active_speaker=args[7],
+                    transcript_segments=args[8],
+                )
+                result.exported_clips.append(clip_info)
+                result.artifacts.extend(clip_info["artifacts"])
+        
         return result
 
     def _export_clip_plan(
@@ -902,6 +955,11 @@ class VideoClipExporter(Exporter):
                 min_hold_seconds=getattr(vc_cfg, "min_hold_seconds", 1.8),
                 switch_hysteresis=getattr(vc_cfg, "switch_hysteresis", 1.25),
                 overlay_events=overlay_events,
+                video_encoder=getattr(vc_cfg, "video_encoder", "auto"),
+                crop_mode=getattr(vc_cfg, "crop_mode", "active_speaker"),
+                frame_stride=getattr(vc_cfg, "frame_stride", 1),
+                detection_scale=getattr(vc_cfg, "detection_scale", 0.5),
+                temporal_smoothing_frames=getattr(vc_cfg, "temporal_smoothing_frames", 3),
             )
             status = "rendered"
 

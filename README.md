@@ -176,6 +176,61 @@ For recurring fiction or roleplay shows, pass `--series-repo <path>` (or set `PO
 
 ---
 
+## Transcription Backends (`auto` | `mlx` | `faster-whisper` | `mock`)
+
+Podclip supports multiple Whisper transcription backends via `--backend` or `PODCLIP_TRANSCRIBE_BACKEND`:
+
+### 1. `auto` (Default)
+Automatically selects the best available backend:
+- On **Apple Silicon macOS** (arm64 Darwin): Uses `mlx-whisper` if installed, with GPU acceleration
+- On **Linux/CPU** or if `mlx-whisper` is not installed: Falls back to `faster-whisper`
+
+### 2. `mlx` (Apple Silicon GPU Acceleration)
+Fast transcription using Apple's MLX framework on M1/M2/M3/M4 Macs:
+
+```bash
+# Install MLX backend
+pip install 'podclip[mlx]'
+
+# Explicitly use MLX
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend mlx
+
+# Or via environment variable
+PODCLIP_TRANSCRIBE_BACKEND=mlx podclip analyze ...
+```
+
+The default model `large-v3-turbo` maps to `mlx-community/whisper-large-v3-turbo` on HuggingFace. You can specify any HuggingFace MLX model directly with `--model mlx-community/whisper-large-v3`.
+
+### 3. `faster-whisper` (CPU/CUDA)
+Cross-platform backend using CTranslate2, works on Linux, Windows, and macOS:
+
+```bash
+# Install faster-whisper backend
+pip install 'podclip[whisper]'
+
+# Explicitly use faster-whisper
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend faster-whisper
+```
+
+### 4. `mock` (Testing & Development)
+Deterministic synthetic transcript for offline testing and development without Whisper:
+
+```bash
+podclip analyze --input ./episode.mp3 --out ./manifest.json --backend mock
+```
+
+### Configure via YAML
+
+```yaml
+# config.yaml
+transcribe:
+  backend: auto  # auto | mlx | faster-whisper | mock
+  model: large-v3-turbo  # or full HuggingFace path
+  language: de
+```
+
+---
+
 ## LLM Execution Modes (`api` | `agent` | `cli`)
 
 Podclip supports three ways to run LLM steps (clip scoring, role tagging, and scene-context extraction) via `--llm-mode` or `PODCLIP_LLM_MODE`:
@@ -302,6 +357,82 @@ Everything in Podclip flows through `clip_manifest.json`, making it easy to insp
 | `podclip sheet import-csv` | Import `Go`/`approved` decisions and character overrides from a local CSV |
 | `podclip sheet sync` | Push candidates or pull approvals from Google Sheets |
 | `podclip export` | Run a pluggable exporter (`video_clip` or audio stem/plan export) + optional webhook |
+
+---
+
+## Fast Mode / High-Throughput Batch Processing
+
+For processing large podcast archives (e.g., 232 German YouTube episodes of ~80 min each), Podclip includes optimizations that can achieve **~20–30 seconds per episode** on Apple Silicon Macs (M4 Pro recommended):
+
+### Key Optimizations
+
+1. **YouTube Transcript Fast-Path** (`--transcript-source auto|youtube|whisper`)
+   - Fetches existing YouTube subtitles (manual or auto-generated) for clip discovery in ~1-2 seconds
+   - Runs Whisper only on selected clips (3-5 per episode) for accurate word-level timestamps
+   - Falls back to full Whisper when no subtitles are available
+
+2. **Clip-Only Video Downloads** (`--fast-youtube`)
+   - Downloads only the needed 30-90s clip sections (plus padding) via `yt-dlp --download-sections`
+   - Avoids downloading full 80-minute video files
+   - Automatic fallback to full download if section download fails
+
+3. **Apple Silicon Hardware Encoding** (`--video-encoder auto|videotoolbox|libx264`)
+   - Detects `h264_videotoolbox` on Apple Silicon and uses GPU-accelerated encoding
+   - Parallel clip rendering with `--render-workers` (auto-detects optimal count)
+   - Falls back cleanly to `libx264` on Linux or when unavailable
+
+4. **Faster Framing Modes** (`--crop-mode active_speaker|center|left|right|custom`)
+   - Fixed-camera podcast seasons can skip face detection entirely with preset crops
+   - `--frame-stride N` samples every Nth frame for faster active-speaker detection
+   - Downscaled detection and temporal smoothing reduce processing time
+
+5. **Staged Parallel Pipeline** (`--discovery-workers`, `--download-workers`, `--render-workers`)
+   - Overlaps stages: while episode N is downloading, N+1..N+k are running LLM clip discovery
+   - Conservative download concurrency (default 2) to avoid YouTube rate limits
+   - Preserves resume state, per-episode error isolation, and `--cleanup-after` behavior
+
+### Recommended Apple Silicon M4 Pro Usage
+
+```bash
+# Fast batch processing of a YouTube playlist
+podclip youtube-batch \
+  --playlist "https://www.youtube.com/playlist?list=YOUR_PLAYLIST" \
+  --out-dir ./output \
+  --fast-youtube \
+  --youtube-video \
+  --youtube-resolution 720 \
+  --export-mode video_clip \
+  --render \
+  --video-encoder auto \
+  --discovery-workers 4 \
+  --download-workers 2 \
+  --render-workers 4 \
+  --crop-mode center \
+  --cleanup-after \
+  --podcast-mode talk
+
+# Or for maximum speed on fixed-camera podcasts:
+podclip youtube-batch \
+  --playlist "..." \
+  --out-dir ./output \
+  --fast-youtube \
+  --youtube-video \
+  --export-mode video_clip \
+  --render \
+  --crop-mode center \
+  --frame-stride 5 \
+  --discovery-workers 5 \
+  --render-workers 6 \
+  --cleanup-after
+```
+
+### Performance Expectations
+
+| Hardware | Mode | Throughput |
+|----------|------|------------|
+| M4 Pro (14-core) | Full pipeline with `--fast-youtube` | ~20-30 sec/episode |
+| M4 Pro (14-core) | Discovery only (no render) | ~5-10 sec/episode |
+| Linux (8-core) + libx264 | Full pipeline | ~60-90 sec/episode |
 
 ---
 

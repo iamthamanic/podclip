@@ -7,6 +7,7 @@ Cleanly separates:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from .config import PodclipConfig, PodcastMode
@@ -18,6 +19,13 @@ from .prefilter import EnergyWindow, detect_energy_windows
 from .series_repo import apply_series_repo
 from .transcribe import TranscriptSegment, TranscriptionBackend, get_transcription_backend
 from .voices import VoiceDB, compute_embedding, extract_unknown_speaker_sample
+
+
+@dataclass
+class AnalysisResult:
+    """Container for analyze_episode results including transcript segments for saving."""
+    manifest: ClipManifest
+    segments: list[TranscriptSegment]
 
 
 def analyze_episode(
@@ -38,7 +46,12 @@ def analyze_episode(
     unknown_samples_dir: str | Path | None = None,
     series_repo: str | Path | None = None,
     agent_dir: str | Path | None = None,
-) -> ClipManifest:
+    youtube_video: bool = False,
+    youtube_resolution: str = "720",
+    keep_media: bool = False,
+    keep_media_dir: str | Path | None = None,
+    return_segments: bool = False,
+) -> ClipManifest | AnalysisResult:
     """Run the full analysis pipeline on a single podcast/video source and return a ClipManifest."""
     apply_series_repo(config, series_repo)
     if agent_dir is not None:
@@ -68,6 +81,10 @@ def analyze_episode(
         feed_url=feed_url,
         guid=guid,
         published_at=published_at,
+        youtube_video=youtube_video,
+        youtube_resolution=youtube_resolution,
+        keep_media=keep_media,
+        keep_media_dir=keep_media_dir,
     ) as media:
         media.source.campaign_id = eff_cid
 
@@ -187,7 +204,7 @@ def analyze_episode(
                 episode_title=media.source.title,
             )
 
-        return ClipManifest(
+        manifest = ClipManifest(
             source=media.source,
             clips=clips,
             unknown_speakers=unknown_speakers,
@@ -202,6 +219,9 @@ def analyze_episode(
                 "scene_context_enriched": scene_enriched,
             },
         )
+        if return_segments:
+            return AnalysisResult(manifest=manifest, segments=segments)
+        return manifest
 
 
 def enrich_clips_scene_context(

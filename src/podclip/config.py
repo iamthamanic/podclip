@@ -29,6 +29,44 @@ DEFAULT_STORYPIPE_PERFORMANCES: tuple[str, ...] = (
 )
 
 PodcastMode = Literal["roleplay", "talk"]
+TranscriptSource = Literal["auto", "whisper", "youtube"]
+CropMode = Literal["active_speaker", "center", "left", "right", "custom"]
+VideoEncoder = Literal["auto", "videotoolbox", "libx264"]
+
+
+@dataclass
+class FastModeConfig:
+    """Configuration for high-throughput fast-path processing."""
+    # YouTube transcript fast-path
+    transcript_source: TranscriptSource = "auto"
+    youtube_subtitle_language: str = "de"
+    prefer_manual_subtitles: bool = True
+    whisper_clips_only: bool = True  # Run Whisper only on selected clips
+    
+    # Clip-only video downloads
+    section_download: bool = True  # Use yt-dlp --download-sections
+    section_padding_seconds: float = 3.0  # Padding around clip sections
+    section_download_fallback: bool = True  # Fall back to full download on failure
+    
+    # Parallel processing
+    llm_concurrency: int = 1  # Number of parallel LLM chunk requests (api mode only)
+    discovery_workers: int = 3  # Parallel transcript/LLM discovery workers
+    download_workers: int = 2  # Parallel video download workers (conservative for rate limits)
+    render_workers: int = 0  # Parallel clip render workers (0 = auto-detect)
+
+
+@dataclass
+class CropConfig:
+    """Configuration for video cropping/framing modes."""
+    mode: CropMode = "active_speaker"
+    # Custom crop ROI (normalized 0-1 coordinates)
+    custom_x: float = 0.5  # Center X
+    custom_y: float = 0.5  # Center Y
+    custom_width: float = 1.0  # Width ratio
+    # Active speaker optimizations
+    frame_stride: int = 1  # Sample every Nth frame (1 = all frames)
+    detection_scale: float = 0.5  # Downscale factor for face detection
+    temporal_smoothing_frames: int = 3  # Frames to smooth crop transitions
 
 
 @dataclass
@@ -124,6 +162,19 @@ class VideoClipConfig:
     safe_zone_top: int = 280
     safe_zone_right: int = 890
     safe_zone_bottom: int = 1248
+    # Hardware encoding (auto detects h264_videotoolbox on Apple Silicon)
+    video_encoder: VideoEncoder = "auto"
+    # Parallel clip rendering (0 = auto-detect based on CPU cores)
+    render_workers: int = 0
+    # Crop/framing mode (active_speaker, center, left, right, custom)
+    crop_mode: CropMode = "active_speaker"
+    crop_custom_x: float = 0.5  # Normalized center X for custom crop
+    crop_custom_y: float = 0.5  # Normalized center Y for custom crop
+    crop_custom_width: float = 1.0  # Width ratio for custom crop
+    # Active speaker optimization settings
+    frame_stride: int = 1  # Sample every Nth frame (1=all, 5-10 for speed)
+    detection_scale: float = 0.5  # Downscale factor for face detection
+    temporal_smoothing_frames: int = 3  # Smooth crop transitions
 
 
 @dataclass
@@ -155,6 +206,8 @@ class PodclipConfig:
     storypipe: StoryPipeConfig = field(default_factory=StoryPipeConfig)
     video_clip: VideoClipConfig = field(default_factory=VideoClipConfig)
     sheets: SheetsConfig = field(default_factory=SheetsConfig)
+    fast_mode: FastModeConfig = field(default_factory=FastModeConfig)
+    crop: CropConfig = field(default_factory=CropConfig)
 
     def resolve_campaign(
         self,
@@ -321,6 +374,10 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
     vc_raw = raw.get("video_clip") or {}
     if vc_raw:
         cw = vc_raw.get("chunk_words", [2, 3])
+        raw_encoder = str(vc_raw.get("video_encoder", "auto")).strip().lower()
+        video_encoder: VideoEncoder = raw_encoder if raw_encoder in {"auto", "videotoolbox", "libx264"} else "auto"
+        raw_crop_mode = str(vc_raw.get("crop_mode", "active_speaker")).strip().lower()
+        crop_mode: CropMode = raw_crop_mode if raw_crop_mode in {"active_speaker", "center", "left", "right", "custom"} else "active_speaker"
         cfg.video_clip = VideoClipConfig(
             aspect_ratio=vc_raw.get("aspect_ratio", "9:16"),
             width=int(vc_raw.get("width", 1080)),
@@ -340,6 +397,49 @@ def load_config(path: str | Path | None = None) -> PodclipConfig:
             safe_zone_top=int(vc_raw.get("safe_zone_top", 280)),
             safe_zone_right=int(vc_raw.get("safe_zone_right", 890)),
             safe_zone_bottom=int(vc_raw.get("safe_zone_bottom", 1248)),
+            video_encoder=video_encoder,
+            render_workers=int(vc_raw.get("render_workers", 0)),
+            crop_mode=crop_mode,
+            crop_custom_x=float(vc_raw.get("crop_custom_x", 0.5)),
+            crop_custom_y=float(vc_raw.get("crop_custom_y", 0.5)),
+            crop_custom_width=float(vc_raw.get("crop_custom_width", 1.0)),
+            frame_stride=int(vc_raw.get("frame_stride", 1)),
+            detection_scale=float(vc_raw.get("detection_scale", 0.5)),
+            temporal_smoothing_frames=int(vc_raw.get("temporal_smoothing_frames", 3)),
+        )
+
+    # Load fast_mode config
+    fm_raw = raw.get("fast_mode") or {}
+    if fm_raw:
+        raw_ts = str(fm_raw.get("transcript_source", "auto")).strip().lower()
+        transcript_source: TranscriptSource = raw_ts if raw_ts in {"auto", "whisper", "youtube"} else "auto"
+        cfg.fast_mode = FastModeConfig(
+            transcript_source=transcript_source,
+            youtube_subtitle_language=str(fm_raw.get("youtube_subtitle_language", cfg.language)),
+            prefer_manual_subtitles=bool(fm_raw.get("prefer_manual_subtitles", True)),
+            whisper_clips_only=bool(fm_raw.get("whisper_clips_only", True)),
+            section_download=bool(fm_raw.get("section_download", True)),
+            section_padding_seconds=float(fm_raw.get("section_padding_seconds", 3.0)),
+            section_download_fallback=bool(fm_raw.get("section_download_fallback", True)),
+            llm_concurrency=int(fm_raw.get("llm_concurrency", 1)),
+            discovery_workers=int(fm_raw.get("discovery_workers", 3)),
+            download_workers=int(fm_raw.get("download_workers", 2)),
+            render_workers=int(fm_raw.get("render_workers", 0)),
+        )
+    
+    # Load crop config
+    crop_raw = raw.get("crop") or {}
+    if crop_raw:
+        raw_crop_mode = str(crop_raw.get("mode", "active_speaker")).strip().lower()
+        crop_mode_val: CropMode = raw_crop_mode if raw_crop_mode in {"active_speaker", "center", "left", "right", "custom"} else "active_speaker"
+        cfg.crop = CropConfig(
+            mode=crop_mode_val,
+            custom_x=float(crop_raw.get("custom_x", 0.5)),
+            custom_y=float(crop_raw.get("custom_y", 0.5)),
+            custom_width=float(crop_raw.get("custom_width", 1.0)),
+            frame_stride=int(crop_raw.get("frame_stride", 1)),
+            detection_scale=float(crop_raw.get("detection_scale", 0.5)),
+            temporal_smoothing_frames=int(crop_raw.get("temporal_smoothing_frames", 3)),
         )
 
     sh_raw = raw.get("sheets") or {}

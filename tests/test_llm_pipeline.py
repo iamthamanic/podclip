@@ -6,7 +6,7 @@ from pathlib import Path
 
 from podclip.config import PodclipConfig
 from podclip.llm import LLMClient, chunk_transcript, parse_visual_cues
-from podclip.pipeline import analyze_episode
+from podclip.pipeline import AnalysisResult, analyze_episode
 from podclip.transcribe import MockTranscriptionBackend, TranscriptSegment
 
 
@@ -98,3 +98,28 @@ def test_analyze_episode_pipeline_with_mocked_llm(synthetic_wav: Path, tmp_path:
     assert any(ln.role == "OOC" for ln in clip.lines)
     assert any(ln.role == "NPC:Wirt" for ln in clip.lines)
     assert len(clip.visual_cues) == 3
+
+
+def test_analyze_episode_returns_segments_for_transcript_save(synthetic_wav: Path, tmp_path: Path) -> None:
+    """Test that analyze_episode can return segments for saving full_transcript.json."""
+    cfg = PodclipConfig()
+    cfg.voices.db_dir = str(tmp_path / "voices")
+    llm = LLMClient(cfg.llm, transport=_mock_llm_transport)
+
+    result = analyze_episode(
+        str(synthetic_wav),
+        cfg,
+        episode_id="vmd_test",
+        title="VMD Testfolge",
+        backend=MockTranscriptionBackend(),
+        llm_client=llm,
+        return_segments=True,
+    )
+
+    assert isinstance(result, AnalysisResult)
+    assert result.manifest is not None
+    assert result.segments is not None
+    assert len(result.segments) > 0
+    assert result.segments[0].segment_id == "seg_0001"
+    assert result.segments[0].text
+    assert len(result.manifest.clips) == 1
